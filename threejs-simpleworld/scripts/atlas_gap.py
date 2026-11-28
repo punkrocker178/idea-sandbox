@@ -3,8 +3,9 @@
 The Atlas (Zhu et al.) traces a footprint and a height from satellite imagery.
 A footprint is kept when most of it is not already an OpenStreetMap building,
 water surface, street, or pedestrian area. Matching outlines are dropped so
-the same house is not drawn twice, and satellite footprints on a boulevard
-are left out.
+the same house is not drawn twice. When that OpenStreetMap outline has no
+height, the Atlas measurement is copied onto it. Satellite footprints on a
+boulevard are left out.
 """
 
 from __future__ import annotations
@@ -37,12 +38,18 @@ SAME_BUILDING_OVERLAP = 0.4
 
 def atlas_height_m(value) -> float:
     """Return a height in metres. Missing and sub-storey values use the OSM fallback."""
+    trusted = trusted_atlas_height(value)
+    return DEFAULT_HEIGHT_M if trusted is None else trusted
+
+
+def trusted_atlas_height(value):
+    """A measured Atlas height, or None when the value cannot be used."""
     try:
         height = float(value)
     except (TypeError, ValueError):
-        return DEFAULT_HEIGHT_M
+        return None
     if not math.isfinite(height) or height < MIN_TRUSTED_HEIGHT_M:
-        return DEFAULT_HEIGHT_M
+        return None
     return height
 
 
@@ -98,6 +105,59 @@ def corridor_rings(centerlines) -> list[tuple[list[tuple[float, float]], list]]:
             if outer is not None:
                 rings.append((outer, holes))
     return rings
+
+
+def fill_untagged_heights(buildings, records, bbox: tuple[float, float, float, float]) -> int:
+    """Give OSM footprints with no height or levels the overlapping Atlas height.
+
+    OpenStreetMap often draws the outline and leaves the height empty. The
+    Atlas measurement is kept when it covers at least 40% of that outline.
+    A tagged ``height`` or ``building:levels`` is left alone. Returns how
+    many buildings changed.
+    """
+    min_lon, min_lat, max_lon, max_lat = bbox
+    metres_lon, metres_lat = _metres_per_degree((min_lat + max_lat) / 2)
+    window = box(min_lon, min_lat, max_lon, max_lat)
+    measured = []
+    for _atlas_id, raw_height, geometry in records:
+        height_m = trusted_atlas_height(raw_height)
+        if height_m is None or geometry is None:
+            continue
+        for part in _polygons(make_valid(geometry).intersection(window)):
+            projected = _to_metres(part, metres_lon, metres_lat)
+            if projected.area >= MIN_FOOTPRINT_AREA_M2:
+                measured.append((projected, height_m))
+    if not measured:
+        return 0
+    index = STRtree([polygon for polygon, _height in measured])
+
+    updated = 0
+    for building in buildings:
+        tags = building.tags or {}
+        if "height" in tags or "building:levels" in tags:
+            continue
+        if str(building.osm_id).startswith("gba:"):
+            continue
+        polygon = _polygon_from_rings(building.footprint, building.holes)
+        if polygon is None:
+            continue
+        projected = _to_metres(make_valid(polygon), metres_lon, metres_lat)
+        if projected.area <= 0:
+            continue
+        best_area = 0.0
+        best_height = None
+        for hit in index.query(projected, predicate="intersects"):
+            piece, height_m = measured[int(hit)]
+            area = projected.intersection(piece).area
+            if area > best_area:
+                best_area = area
+                best_height = height_m
+        if best_height is None or best_area / projected.area < SAME_BUILDING_OVERLAP:
+            continue
+        building.height_m = best_height
+        building.levels = max(1, round(best_height / LEVEL_HEIGHT_M))
+        updated += 1
+    return updated
 
 
 def add_missing_atlas_buildings(city: o3.CityModel3D, records, occupied_extra=()) -> int:

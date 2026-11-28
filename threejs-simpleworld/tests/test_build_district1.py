@@ -7,6 +7,7 @@ from shapely.geometry import box
 
 from scripts.build_district1 import (
     DISTRICT1_BBOX,
+    apply_surveyed_heights,
     city_from_overpass,
     district_overpass_query,
     export_district_glb,
@@ -16,6 +17,31 @@ from scripts.build_district1 import (
     street_corridor_rings,
 )
 from scripts.atlas_gap import add_missing_atlas_buildings
+
+
+def test_la_vela_keeps_its_surveyed_height_when_the_atlas_is_short():
+    # Way 862121651 is the hotel. The Atlas measures 32 m; the tower is 110 m.
+    payload = {
+        "elements": [
+            {"type": "node", "id": 1, "lon": 106.68552, "lat": 10.78848},
+            {"type": "node", "id": 2, "lon": 106.68621, "lat": 10.78848},
+            {"type": "node", "id": 3, "lon": 106.68621, "lat": 10.78923},
+            {"type": "node", "id": 4, "lon": 106.68552, "lat": 10.78923},
+            {
+                "type": "way",
+                "id": 862121651,
+                "nodes": [1, 2, 3, 4, 1],
+                "tags": {"building": "yes"},
+            },
+        ]
+    }
+    city = city_from_overpass(payload)
+    city.buildings[0].height_m = 32.42
+
+    updated = apply_surveyed_heights(city.buildings)
+
+    assert updated == 1
+    assert city.buildings[0].height_m == 110
 
 
 def test_district1_bbox_contains_ben_thanh_market():
