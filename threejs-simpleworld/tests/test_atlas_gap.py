@@ -11,6 +11,7 @@ from scripts.atlas_gap import (
     add_missing_atlas_buildings,
     atlas_height_m,
     corridor_rings,
+    fill_untagged_heights,
     missing_buildings,
 )
 from scripts.build_district1 import DISTRICT1_BBOX, city_from_overpass, export_district_glb
@@ -27,6 +28,59 @@ def _area_m2(mesh, latitude):
     metres_lon = 111_320.0 * math.cos(math.radians(latitude))
     polygon = Polygon(mesh.footprint, mesh.holes)
     return scale(polygon, xfact=metres_lon, yfact=111_320.0, origin=(0.0, 0.0)).area
+
+
+def test_untagged_osm_building_uses_the_overlapping_atlas_height():
+    # Trường THPT Đông Đô has a footprint and no height, so the model was 3 floors.
+    payload = {
+        "elements": [
+            {"type": "node", "id": 1, "lon": 106.71164, "lat": 10.78847},
+            {"type": "node", "id": 2, "lon": 106.71213, "lat": 10.78847},
+            {"type": "node", "id": 3, "lon": 106.71213, "lat": 10.78912},
+            {"type": "node", "id": 4, "lon": 106.71164, "lat": 10.78912},
+            {
+                "type": "way",
+                "id": 1041338118,
+                "nodes": [1, 2, 3, 4, 1],
+                "tags": {"building": "school", "name": "Trường Trung học phổ thông Đông Đô"},
+            },
+        ]
+    }
+    city = city_from_overpass(payload)
+    assert city.buildings[0].height_m == DEFAULT_HEIGHT_M
+    records = [
+        ("1041338118", 6.43, _rect(106.71164, 10.78847, 106.71213, 10.78912)),
+        ("elsewhere", 40.0, _rect(106.7050, 10.7800, 106.7054, 10.7803)),
+    ]
+
+    updated = fill_untagged_heights(city.buildings, records, DISTRICT1_BBOX)
+
+    assert updated == 1
+    assert city.buildings[0].height_m == 6.43
+
+
+def test_a_tagged_height_is_not_replaced_by_the_atlas():
+    payload = {
+        "elements": [
+            {"type": "node", "id": 1, "lon": 106.71164, "lat": 10.78847},
+            {"type": "node", "id": 2, "lon": 106.71213, "lat": 10.78847},
+            {"type": "node", "id": 3, "lon": 106.71213, "lat": 10.78912},
+            {"type": "node", "id": 4, "lon": 106.71164, "lat": 10.78912},
+            {
+                "type": "way",
+                "id": 10,
+                "nodes": [1, 2, 3, 4, 1],
+                "tags": {"building": "yes", "height": "147"},
+            },
+        ]
+    }
+    city = city_from_overpass(payload)
+    records = [("cover", 6.43, _rect(106.71164, 10.78847, 106.71213, 10.78912))]
+
+    updated = fill_untagged_heights(city.buildings, records, DISTRICT1_BBOX)
+
+    assert updated == 0
+    assert city.buildings[0].height_m == 147
 
 
 def test_heights_below_one_storey_use_the_osm_fallback():

@@ -3,8 +3,9 @@
 The GLB is what the Three.js viewer loads. osm2threejs extrudes each OpenStreetMap
 footprint into a closed solid. Buildings mapped with building:part ways extrude
 each section at its own height, and the outline keeps only what parts do not
-cover. Global Building Atlas footprints fill houses OSM does not map. Untagged
-buildings default to 3 floors at 3.2 m.
+cover. Global Building Atlas footprints fill houses OSM does not map. An
+OpenStreetMap footprint with no height uses the overlapping Atlas height;
+otherwise untagged buildings default to 3 floors at 3.2 m.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from scripts.atlas_gap import (
     _rings_lonlat,
     _to_metres,
     add_missing_atlas_buildings,
+    fill_untagged_heights,
     corridor_rings,
     fetch_atlas_records,
 )
@@ -91,6 +93,28 @@ STREET_COLOR = "#3a3a3a"
 STREET_Y_M = 0.12
 BRIDGE_Y_M = 0.55
 MAX_STREET_WIDTH_M = 30.0
+
+# The Atlas height for these outlines is far below the surveyed tower.
+# OpenStreetMap has the footprint and no height or levels tag.
+SURVEYED_HEIGHT_M = {
+    862121651: 110.0,  # La Vela Saigon Hotel / Terra Royal, 28 floors
+}
+
+
+def apply_surveyed_heights(buildings) -> int:
+    """Replace a short untagged height with a surveyed tower height. Returns how many."""
+    updated = 0
+    for building in buildings:
+        height_m = SURVEYED_HEIGHT_M.get(building.osm_id)
+        if height_m is None:
+            continue
+        tags = building.tags or {}
+        if "height" in tags or "building:levels" in tags:
+            continue
+        building.height_m = height_m
+        building.levels = max(1, round(height_m / 3.2))
+        updated += 1
+    return updated
 
 
 def city_from_overpass(payload: dict) -> o3.CityModel3D:
@@ -790,7 +814,8 @@ def write_outputs(city: o3.CityModel3D, rings) -> None:
                 "height, and the outline keeps only the uncovered remainder. "
                 "Global Building Atlas footprints are added where they "
                 "are not already an OpenStreetMap building, water surface, "
-                "street, or pedestrian area. "
+                "street, or pedestrian area. An OpenStreetMap footprint with "
+                "no height or levels uses the overlapping Atlas height. "
                 "Streets are dark gray ribbons from OSM highways. Blue surfaces are OSM "
                 "water polygons clipped to the District 1 boundary, including "
                 "the Saigon River, canals, lakes, and ponds. Green trees are "
@@ -808,11 +833,15 @@ def main() -> int:
     print(f"Overpass elements: {len(payload.get('elements', []))}", flush=True)
     city = city_from_overpass(payload)
     print(f"OpenStreetMap buildings: {city.building_count}", flush=True)
-    part_count = apply_building_parts(city, payload)
-    print(f"Building parts: {part_count}", flush=True)
     print("Querying the Global Building Atlas for District 1…", flush=True)
     records = fetch_atlas_records(DISTRICT1_BBOX)
     print(f"Atlas footprints in the district box: {len(records)}", flush=True)
+    filled = fill_untagged_heights(city.buildings, records, DISTRICT1_BBOX)
+    print(f"Untagged buildings given an Atlas height: {filled}", flush=True)
+    surveyed = apply_surveyed_heights(city.buildings)
+    print(f"Surveyed tower heights applied: {surveyed}", flush=True)
+    part_count = apply_building_parts(city, payload)
+    print(f"Building parts: {part_count}", flush=True)
     blockers = pedestrian_area_rings(payload) + street_corridor_rings(city)
     print(f"Street and pedestrian blockers: {len(blockers)}", flush=True)
     added = add_missing_atlas_buildings(city, records, blockers)
