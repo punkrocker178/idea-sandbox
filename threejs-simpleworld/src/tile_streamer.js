@@ -1,0 +1,344 @@
+import * as THREE from "three";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+import { ROAD_COLOR, applyStreetColor, createBasemapCanvas } from "./basemap.js";
+import { metersPerDegree, stitchSatellite } from "./imagery.js";
+
+/** District 1 box. The live and static views share its centre as the world origin. */
+export const SESSION_BBOX = [106.6816889, 10.753519, 106.7151954, 10.7969493];
+
+export const STREAM_ZOOM = 15;
+export const LOAD_RADIUS = 1;
+export const KEEP_RADIUS = 2;
+const MAX_FETCHES = 3;
+
+export function originFromBbox(bbox) {
+  return {
+    lon: (bbox[0] + bbox[2]) / 2,
+    lat: (bbox[1] + bbox[3]) / 2,
+  };
+}
+
+/** Session metres. +X east, +Z south, from a longitude/latitude origin. */
+export function lonLatToWorld(lon, lat, origin) {
+  const { mLon, mLat } = metersPerDegree(origin.lat);
+  return {
+    x: (lon - origin.lon) * mLon,
+    z: -((lat - origin.lat) * mLat),
+  };
+}
+
+export function worldToLonLat(x, z, origin) {
+  const { mLon, mLat } = metersPerDegree(origin.lat);
+  return {
+    longitude: origin.lon + x / mLon,
+    latitude: origin.lat - z / mLat,
+  };
+}
+
+export function lonLatToTile(lon, lat, zoom = STREAM_ZOOM) {
+  const n = 2 ** zoom;
+  const latRad = (lat * Math.PI) / 180;
+  const wrapped = Math.floor(((lon + 180) / 360) * n);
+  const x = ((wrapped % n) + n) % n;
+  let y = Math.floor(
+    ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2) * n,
+  );
+  y = Math.min(n - 1, Math.max(0, y));
+  return { z: zoom, x, y };
+}
+
+function tileLatitude(row, n) {
+  const mercator = Math.PI * (1 - (2 * row) / n);
+  return (Math.atan(Math.sinh(mercator)) * 180) / Math.PI;
+}
+
+export function tileToBbox(z, x, y) {
+  const n = 2 ** z;
+  return {
+    lonWest: (x / n) * 360 - 180,
+    lonEast: ((x + 1) / n) * 360 - 180,
+    latNorth: tileLatitude(y, n),
+    latSouth: tileLatitude(y + 1, n),
+  };
+}
+
+export function tileKey(tile) {
+  return `${tile.z}/${tile.x}/${tile.y}`;
+}
+
+export function tilesInRadius(center, radius) {
+  const n = 2 ** center.z;
+  const tiles = [];
+  for (let dx = -radius; dx <= radius; dx += 1) {
+    for (let dy = -radius; dy <= radius; dy += 1) {
+      const y = center.y + dy;
+      if (y < 0 || y >= n) continue;
+      const wrapped = center.x + dx;
+      const x = ((wrapped % n) + n) % n;
+      const chebyshev = Math.max(Math.abs(dx), Math.abs(dy));
+      tiles.push({
+        z: center.z,
+        x,
+        y,
+        chebyshev,
+        distance: Math.hypot(dx, dy),
+      });
+    }
+  }
+  tiles.sort((a, b) => a.chebyshev - b.chebyshev || a.distance - b.distance || a.y - b.y || a.x - b.x);
+  return tiles;
+}
+
+/**
+ * Tiles to fetch (load radius) and loaded tiles to drop (outside the keep radius).
+ * `residentKeys` is the set of tiles already loaded, queued, or in flight.
+ */
+export function planTileSet(center, residentKeys, { loadRadius = LOAD_RADIUS, keepRadius = KEEP_RADIUS } = {}) {
+  const load = tilesInRadius(center, loadRadius);
+  const keepKeys = new Set(tilesInRadius(center, keepRadius).map(tileKey));
+  const drop = [];
+  for (const key of residentKeys) {
+    if (!keepKeys.has(key)) drop.push(key);
+  }
+  return { load, drop, keepKeys };
+}
+
+function recolorStreets(root) {
+  const materials = [];
+  root.traverse((child) => {
+    if (!child.isMesh || !child.material) return;
+    const list = Array.isArray(child.material) ? child.material : [child.material];
+    materials.push(...list);
+  });
+  applyStreetColor(materials, ROAD_COLOR);
+}
+
+function textureFromCanvas(canvas) {
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+function tileCenter(bounds) {
+  return {
+    lon: (bounds.lonWest + bounds.lonEast) / 2,
+    lat: (bounds.latSouth + bounds.latNorth) / 2,
+  };
+}
+
+function localGround(bounds) {
+  const center = tileCenter(bounds);
+  const { mLon, mLat } = metersPerDegree(center.lat);
+  const x0 = (bounds.lonWest - center.lon) * mLon;
+  const x1 = (bounds.lonEast - center.lon) * mLon;
+  const zSouth = -((bounds.latSouth - center.lat) * mLat);
+  const zNorth = -((bounds.latNorth - center.lat) * mLat);
+  const y = -0.2;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute(
+    "position",
+    new THREE.Float32BufferAttribute(
+      [x0, y, zSouth, x1, y, zSouth, x1, y, zNorth, x0, y, zNorth],
+      3,
+    ),
+  );
+  geometry.setAttribute("uv", new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
+  geometry.setIndex([0, 1, 2, 0, 2, 3]);
+  geometry.computeVertexNormals();
+  return new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color: "#e6dfd3" }));
+}
+
+function disposeTileObject(group) {
+  group.traverse((child) => {
+    child.geometry?.dispose();
+    const list = Array.isArray(child.material) ? child.material : [child.material];
+    for (const material of list) material?.dispose();
+  });
+}
+
+export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
+  const origin = originFromBbox(bbox);
+  const root = new THREE.Group();
+  root.name = "stream";
+  root.visible = false;
+  scene.add(root);
+
+  const loader = new GLTFLoader();
+  const tiles = new Map();
+  const inflight = new Map();
+  const queued = new Set();
+  const queue = [];
+  let wanted = new Set();
+  let active = false;
+  let groundMode = "satellite";
+  let fetching = 0;
+
+  function applyGround(tile) {
+    const texture = groundMode === "map" ? tile.mapTexture : tile.satelliteTexture;
+    tile.ground.material.map = texture || null;
+    tile.ground.material.color.set(texture ? "#ffffff" : "#e6dfd3");
+    tile.ground.material.needsUpdate = true;
+  }
+
+  function snapshot() {
+    let buildings = 0;
+    let streets = 0;
+    let trees = 0;
+    let ready = 0;
+    for (const tile of tiles.values()) {
+      if (!tile.meta) continue;
+      ready += 1;
+      buildings += Number(tile.meta.building_count) || 0;
+      streets += Number(tile.meta.street_count) || 0;
+      trees += Number(tile.meta.tree_count) || 0;
+    }
+    const stats = {
+      buildings,
+      streets,
+      trees,
+      ready,
+      total: wanted.size,
+      pending: fetching + queued.size,
+    };
+    onStats?.(stats);
+    if (!active) return stats;
+    if (stats.pending > 0) onStatus?.(`Streaming tiles ${Math.min(stats.ready, stats.total)}/${stats.total || stats.ready}`);
+    else if (stats.ready > 0) onStatus?.("ready");
+    return stats;
+  }
+
+  function cancel(key) {
+    wanted.delete(key);
+    queued.delete(key);
+    const controller = inflight.get(key);
+    controller?.abort();
+    inflight.delete(key);
+    const tile = tiles.get(key);
+    if (!tile) return;
+    root.remove(tile.group);
+    disposeTileObject(tile.group);
+    tile.satelliteTexture?.dispose();
+    tile.mapTexture?.dispose();
+    tiles.delete(key);
+  }
+
+  function enqueue(tile) {
+    const key = tileKey(tile);
+    if (tiles.has(key) || inflight.has(key) || queued.has(key) || !wanted.has(key)) return false;
+    queued.add(key);
+    queue.push(tile);
+    pump();
+    return true;
+  }
+
+  function pump() {
+    while (fetching < MAX_FETCHES && queue.length) {
+      const tile = queue.shift();
+      const key = tileKey(tile);
+      if (!queued.has(key) || !wanted.has(key)) {
+        queued.delete(key);
+        continue;
+      }
+      queued.delete(key);
+      start(tile);
+    }
+  }
+
+  function parseGltf(buffer) {
+    return new Promise((resolve, reject) => {
+      loader.parse(buffer, "", resolve, reject);
+    });
+  }
+
+  async function start(tile) {
+    const key = tileKey(tile);
+    const controller = new AbortController();
+    inflight.set(key, controller);
+    fetching += 1;
+    try {
+      const [modelResponse, metaResponse] = await Promise.all([
+        fetch(`/api/tiles/${key}.glb`, { signal: controller.signal }),
+        fetch(`/api/tiles/${key}.json`, { signal: controller.signal }),
+      ]);
+      if (!modelResponse.ok || !metaResponse.ok) {
+        throw new Error(`Tile ${key} failed (${modelResponse.status})`);
+      }
+      const [buffer, meta] = await Promise.all([modelResponse.arrayBuffer(), metaResponse.json()]);
+      if (controller.signal.aborted || !wanted.has(key)) return;
+      const gltf = await parseGltf(buffer);
+      if (controller.signal.aborted || !wanted.has(key)) return;
+      recolorStreets(gltf.scene);
+      const bounds = tileToBbox(tile.z, tile.x, tile.y);
+      const center = tileCenter(bounds);
+      const world = lonLatToWorld(center.lon, center.lat, origin);
+      const group = new THREE.Group();
+      group.name = `tile-${key}`;
+      group.position.set(world.x, 0, world.z);
+      const ground = localGround(bounds);
+      ground.name = "ground";
+      group.add(ground, gltf.scene);
+      const record = {
+        group,
+        ground,
+        meta,
+        satelliteTexture: null,
+        mapTexture: null,
+      };
+      if (meta.basemap) {
+        record.mapTexture = textureFromCanvas(createBasemapCanvas(meta.basemap, bounds));
+      }
+      tiles.set(key, record);
+      root.add(group);
+      applyGround(record);
+      stitchSatellite(bounds)
+        .then((canvas) => {
+          if (controller.signal.aborted || tiles.get(key) !== record) return;
+          record.satelliteTexture = textureFromCanvas(canvas);
+          applyGround(record);
+        })
+        .catch(() => {});
+    } catch (error) {
+      if (error?.name === "AbortError") return;
+      onStatus?.(`Tile ${key} failed. The rest of the stream continues.`, true);
+    } finally {
+      fetching -= 1;
+      inflight.delete(key);
+      snapshot();
+      pump();
+    }
+  }
+
+  return {
+    root,
+    get active() {
+      return active;
+    },
+    setActive(value) {
+      active = Boolean(value);
+      root.visible = active;
+    },
+    setGroundMode(mode) {
+      groundMode = mode === "map" ? "map" : "satellite";
+      for (const tile of tiles.values()) applyGround(tile);
+    },
+    update(focus) {
+      if (!active || !focus) return;
+      const { longitude, latitude } = worldToLonLat(focus.x, focus.z, origin);
+      const center = lonLatToTile(longitude, latitude, STREAM_ZOOM);
+      const resident = new Set([...tiles.keys(), ...inflight.keys(), ...queued]);
+      const plan = planTileSet(center, resident);
+      wanted = new Set(plan.load.map(tileKey));
+      for (const key of plan.drop) cancel(key);
+      let added = false;
+      for (const tile of plan.load) {
+        if (enqueue(tile)) added = true;
+      }
+      if (added || plan.drop.length) snapshot();
+    },
+    dispose() {
+      for (const key of [...tiles.keys(), ...inflight.keys(), ...queued]) cancel(key);
+      scene.remove(root);
+    },
+  };
+}

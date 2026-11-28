@@ -6,10 +6,12 @@ from shapely.affinity import scale
 from shapely.geometry import Polygon, box
 
 from scripts.atlas_gap import (
+    ATLAS_PARQUET_URL,
     DEFAULT_HEIGHT_M,
     MIN_FOOTPRINT_AREA_M2,
     add_missing_atlas_buildings,
     atlas_height_m,
+    atlas_parquet_urls,
     corridor_rings,
     fill_untagged_heights,
     missing_buildings,
@@ -18,6 +20,25 @@ from scripts.build_district1 import DISTRICT1_BBOX, city_from_overpass, export_d
 
 
 BBOX = (106.70, 10.77, 106.71, 10.78)
+
+
+def test_district_1_uses_the_existing_five_degree_atlas_tile():
+    assert atlas_parquet_urls(DISTRICT1_BBOX) == [ATLAS_PARQUET_URL]
+
+
+def test_a_box_that_ends_on_a_grid_line_does_not_include_the_next_tile():
+    assert atlas_parquet_urls((105, 10, 110, 15)) == [ATLAS_PARQUET_URL]
+
+
+def test_atlas_urls_cross_the_equator_and_the_prime_meridian():
+    urls = atlas_parquet_urls((-0.1, -0.1, 0.1, 0.1))
+    names = {url.rsplit("/", 1)[-1] for url in urls}
+    assert names == {
+        "w005_n00_e000_s05.parquet",
+        "w005_n05_e000_n00.parquet",
+        "e000_n00_e005_s05.parquet",
+        "e000_n05_e005_n00.parquet",
+    }
 
 
 def _rect(lon0, lat0, lon1, lat1):

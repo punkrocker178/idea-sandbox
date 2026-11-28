@@ -8,13 +8,18 @@ from shapely.geometry import box
 from scripts.build_district1 import (
     DISTRICT1_BBOX,
     apply_surveyed_heights,
+    assemble_tile_city,
+    build_tile_bundle,
     city_from_overpass,
     district_overpass_query,
     export_district_glb,
+    footprint_centroid,
+    in_half_open_bbox,
     osm_water_rings,
     pedestrian_area_rings,
     saigon_river_rings,
     street_corridor_rings,
+    tile_overpass_query,
 )
 from scripts.atlas_gap import add_missing_atlas_buildings
 
@@ -307,6 +312,43 @@ def test_osm_trees_are_green_and_stand_above_the_ground(tmp_path):
 
 def test_overpass_query_includes_pedestrian_street_areas():
     assert 'relation["highway"="pedestrian"]' in district_overpass_query()
+
+
+def test_tile_query_includes_residential_landuse():
+    assert 'way["landuse"="residential"]' in tile_overpass_query(DISTRICT1_BBOX)
+    assert 'relation["leisure"="garden"]' in tile_overpass_query(DISTRICT1_BBOX)
+
+
+def test_adjacent_tiles_keep_each_building_once():
+    west = _closed_way(1, 106.702, 10.772, 106.704, 10.774, {"building": "yes", "height": "10"})
+    boundary = _closed_way(2, 106.709, 10.772, 106.711, 10.774, {"building": "yes", "height": "12"})
+    east = _closed_way(3, 106.712, 10.772, 106.714, 10.774, {"building": "yes", "height": "8"})
+    payload = {"elements": west + boundary + east}
+    tile_a = (106.70, 10.77, 106.71, 10.78)
+    tile_b = (106.71, 10.77, 106.72, 10.78)
+
+    city_a, _rings_a, _basemap_a = assemble_tile_city(tile_a, payload, [])
+    city_b, _rings_b, _basemap_b = assemble_tile_city(tile_b, payload, [])
+    ids_a = {building.osm_id for building in city_a.buildings}
+    ids_b = {building.osm_id for building in city_b.buildings}
+
+    assert ids_a.isdisjoint(ids_b)
+    assert ids_a | ids_b == {1, 2, 3}
+    for city, tile in ((city_a, tile_a), (city_b, tile_b)):
+        for building in city.buildings:
+            lon, lat = footprint_centroid(building)
+            assert in_half_open_bbox(lon, lat, tile)
+
+
+def test_a_water_tile_with_no_buildings_still_writes_a_glb():
+    tile = (106.70, 10.77, 106.71, 10.78)
+    pond = _closed_way(30, 106.702, 10.772, 106.704, 10.774, {"natural": "water"})
+    glb, meta = build_tile_bundle(tile, payload={"elements": pond}, records=[])
+    gltf = _gltf_json(glb)
+
+    assert meta["building_count"] == 0
+    assert meta["bbox"] == list(tile)
+    assert any(material["name"] == "water" for material in gltf["materials"])
 
 
 def test_footpaths_do_not_block_atlas_buildings():

@@ -11,6 +11,7 @@ boulevard are left out.
 from __future__ import annotations
 
 import math
+import threading
 
 import duckdb
 import osm2threejs as o3
@@ -20,9 +21,10 @@ from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Polyg
 from shapely.geometry.base import BaseGeometry
 
 # 5° tile e105_n15_e110_n10 covers longitude 105–110 and latitude 10–15.
-ATLAS_PARQUET_URL = (
-    "https://data.source.coop/tge-labs/globalbuildingatlas-lod1/e105_n15_e110_n10.parquet"
-)
+ATLAS_PARQUET_BASE = "https://data.source.coop/tge-labs/globalbuildingatlas-lod1"
+ATLAS_PARQUET_URL = f"{ATLAS_PARQUET_BASE}/e105_n15_e110_n10.parquet"
+_ATLAS_INSTALL_LOCK = threading.Lock()
+_ATLAS_THREAD = threading.local()
 
 # Same fallback osm2threejs uses when a building has no height tag: 3 floors.
 LEVEL_HEIGHT_M = 3.2
@@ -53,29 +55,94 @@ def trusted_atlas_height(value):
     return height
 
 
+def _atlas_lon_token(degrees: int) -> str:
+    """Source Coop longitude token, such as ``e105`` or ``w010``."""
+    hemisphere = "w" if degrees < 0 else "e"
+    return f"{hemisphere}{abs(degrees):03d}"
+
+
+def _atlas_lat_token(degrees: int) -> str:
+    """Source Coop latitude token, such as ``n15`` or ``s05``."""
+    hemisphere = "s" if degrees < 0 else "n"
+    return f"{hemisphere}{abs(degrees):02d}"
+
+
+def atlas_parquet_urls(bbox: tuple[float, float, float, float]) -> list[str]:
+    """5° Global Building Atlas parquet URLs that meet ``bbox``.
+
+    A tile is named from its west and north edges, then its east and south
+    edges. A box that crosses a 5° line reads every tile it touches. The east
+    and north edges of ``bbox`` are exclusive, so a box that ends on a grid
+    line does not pull the next tile.
+    """
+    min_lon, min_lat, max_lon, max_lat = bbox
+    epsilon = 1e-9
+    lon0 = math.floor(min_lon / 5.0) * 5
+    lon1 = math.floor((max_lon - epsilon) / 5.0) * 5
+    lat0 = math.floor(min_lat / 5.0) * 5
+    lat1 = math.floor((max_lat - epsilon) / 5.0) * 5
+    urls = []
+    lon = lon0
+    while lon <= lon1:
+        lat = lat0
+        while lat <= lat1:
+            name = (
+                f"{_atlas_lon_token(lon)}_{_atlas_lat_token(lat + 5)}"
+                f"_{_atlas_lon_token(lon + 5)}_{_atlas_lat_token(lat)}.parquet"
+            )
+            urls.append(f"{ATLAS_PARQUET_BASE}/{name}")
+            lat += 5
+        lon += 5
+    return urls
+
+
+def atlas_connection():
+    """One DuckDB connection per thread, with httpfs and spatial already loaded."""
+    connection = getattr(_ATLAS_THREAD, "connection", None)
+    if connection is not None:
+        return connection
+    with _ATLAS_INSTALL_LOCK:
+        connection = duckdb.connect()
+        connection.execute("INSTALL httpfs; LOAD httpfs; INSTALL spatial; LOAD spatial;")
+    _ATLAS_THREAD.connection = connection
+    return connection
+
+
+def _missing_atlas_tile(exc: Exception) -> bool:
+    """True when a parquet URL is absent, such as a 5° cell over the ocean."""
+    text = str(exc).lower()
+    return "404" in text or "not found" in text or "http error" in text
+
+
 def fetch_atlas_records(bbox: tuple[float, float, float, float]):
     """Download Atlas footprints whose boxes meet ``bbox``.
 
     ``bbox`` is (min lon, min lat, max lon, max lat). Each record is
-    ``(id, height, geometry)`` in longitude/latitude.
+    ``(id, height, geometry)`` in longitude/latitude. A missing 5° parquet
+    is skipped so ocean cells do not fail the tile.
     """
     min_lon, min_lat, max_lon, max_lat = bbox
-    connection = duckdb.connect()
-    connection.execute("INSTALL httpfs; LOAD httpfs; INSTALL spatial; LOAD spatial;")
-    rows = connection.execute(
-        """
-        SELECT id, height, ST_AsWKB(geometry)
-        FROM read_parquet(?)
-        WHERE bbox.xmax >= ? AND bbox.xmin <= ?
-          AND bbox.ymax >= ? AND bbox.ymin <= ?
-        """,
-        [ATLAS_PARQUET_URL, min_lon, max_lon, min_lat, max_lat],
-    ).fetchall()
+    connection = atlas_connection()
     records = []
-    for atlas_id, height, wkb in rows:
-        if wkb is None:
-            continue
-        records.append((str(atlas_id), height, from_wkb(bytes(wkb))))
+    for url in atlas_parquet_urls(bbox):
+        try:
+            rows = connection.execute(
+                """
+                SELECT id, height, ST_AsWKB(geometry)
+                FROM read_parquet(?)
+                WHERE bbox.xmax >= ? AND bbox.xmin <= ?
+                  AND bbox.ymax >= ? AND bbox.ymin <= ?
+                """,
+                [url, min_lon, max_lon, min_lat, max_lat],
+            ).fetchall()
+        except Exception as exc:
+            if _missing_atlas_tile(exc):
+                continue
+            raise
+        for atlas_id, height, wkb in rows:
+            if wkb is None:
+                continue
+            records.append((str(atlas_id), height, from_wkb(bytes(wkb))))
     return records
 
 
