@@ -818,7 +818,7 @@ def export_district_glb(
 ) -> None:
     """Write building solids plus the named extra surfaces.
 
-    Streamed tiles pass ``include=("streets",)``. Water and trees stay out of
+    Streamed tiles pass ``include=()``. Streets, water, and trees stay out of
     that GLB so the viewer can draw them from the tile JSON.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -983,6 +983,7 @@ def basemap_from_city(city: o3.CityModel3D, payload: dict, bbox) -> dict:
         features["roads"].append(
             {
                 "width": round(float(road.width_m), 1),
+                "bridge": bool(road.is_bridge),
                 "points": _round_ring(road.centerline),
             }
         )
@@ -1015,12 +1016,15 @@ def assemble_tile_city(tile_bbox, payload: dict, records):
 
 
 def _glb_bytes(city: o3.CityModel3D, rings) -> bytes:
-    """Export a streamed tile: buildings and street ribbons, not water or trees."""
+    """Export a streamed tile of building solids only.
+
+    Streets, water, and trees are sent as JSON and drawn by the viewer.
+    """
     handle, name = tempfile.mkstemp(suffix=".glb")
     os.close(handle)
     path = Path(name)
     try:
-        export_district_glb(city, rings, path, include=("streets",))
+        export_district_glb(city, rings, path, include=())
         return path.read_bytes()
     finally:
         path.unlink(missing_ok=True)

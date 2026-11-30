@@ -353,9 +353,10 @@ def test_a_water_tile_with_no_buildings_still_writes_a_glb():
     assert meta["water"][0]["outer"][0] == [106.702, 10.772]
     assert "water" not in names
     assert "trees" not in names
+    assert "streets" not in names
 
 
-def test_streamed_tile_keeps_trees_and_water_out_of_the_glb():
+def test_streamed_tile_leaves_streets_water_and_trees_out_of_the_glb():
     tile = (106.70, 10.77, 106.71, 10.78)
     building = _closed_way(1, 106.702, 10.772, 106.703, 10.773, {"building": "yes", "height": "10"})
     pond = _closed_way(30, 106.705, 10.775, 106.706, 10.776, {"natural": "water"})
@@ -366,16 +367,32 @@ def test_streamed_tile_keeps_trees_and_water_out_of_the_glb():
         "lat": 10.774,
         "tags": {"natural": "tree"},
     }
-    glb, meta = build_tile_bundle(tile, payload={"elements": building + pond + [tree]}, records=[])
+    bridge = _open_way(
+        80,
+        [(106.701, 10.7745), (106.708, 10.7745)],
+        {"highway": "primary", "bridge": "yes", "lanes": "4"},
+    )
+    glb, meta = build_tile_bundle(
+        tile, payload={"elements": building + pond + [tree] + bridge}, records=[]
+    )
     gltf = _gltf_json(glb)
     names = [material["name"] for material in gltf.get("materials", [])]
 
     assert meta["building_count"] >= 1
     assert meta["tree_count"] == 1
+    assert meta["street_count"] == 1
     assert meta["trees"] == [{"lon": 106.704, "lat": 10.774, "height": 6.0, "radius": 2.5}]
     assert len(meta["water"]) == 1
+    assert meta["basemap"]["roads"] == [
+        {
+            "width": 14.0,
+            "bridge": True,
+            "points": [[106.701, 10.7745], [106.708, 10.7745]],
+        }
+    ]
     assert "water" not in names
     assert "trees" not in names
+    assert "streets" not in names
 
 
 def test_footpaths_do_not_block_atlas_buildings():

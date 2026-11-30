@@ -8,6 +8,7 @@ import {
   LOAD_RADIUS,
   SESSION_BBOX,
   STREAM_SETTLE_MS,
+  createStreetMesh,
   createTileStreamer,
   createTreeMesh,
   createWaterMesh,
@@ -85,6 +86,27 @@ test("a pond becomes a water mesh above the ground", () => {
   const box = group.children[0].geometry.boundingBox;
   assert.ok(box.max.x > box.min.x);
   assert.ok(box.max.z !== box.min.z);
+});
+
+test("an east-west street is a ribbon of the given width, and a bridge sits higher", () => {
+  const bounds = { lonWest: 106.7, lonEast: 106.71, latSouth: 10.77, latNorth: 10.78 };
+  const surface = createStreetMesh(
+    [{ width: 14, bridge: false, points: [[106.702, 10.775], [106.706, 10.775]] }],
+    bounds,
+  );
+  surface.children[0].geometry.computeBoundingBox();
+  const road = surface.children[0].geometry.boundingBox;
+  assert.ok(Math.abs(road.max.y - 0.12) < 1e-4);
+  assert.ok(Math.abs(road.max.z - road.min.z - 14) < 0.05);
+  assert.ok(road.max.x > road.min.x);
+
+  const bridge = createStreetMesh(
+    [{ width: 14, bridge: true, points: [[106.702, 10.776], [106.706, 10.776]] }],
+    bounds,
+  );
+  bridge.children[0].geometry.computeBoundingBox();
+  assert.ok(Math.abs(bridge.children[0].geometry.boundingBox.max.y - 0.55) < 1e-4);
+  assert.equal(bridge.children[0].material.color.getHexString(), "3a3a3a");
 });
 
 test("a tree at the tile centre stands on the local origin", () => {

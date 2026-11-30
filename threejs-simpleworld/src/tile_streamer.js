@@ -18,6 +18,9 @@ const WATER_COLOR = "#2a6cb3";
 const TREE_COLOR = "#3c8f4a";
 const WATER_Y = 0.35;
 const TREE_Y = 0.25;
+const STREET_Y = 0.12;
+const BRIDGE_Y = 0.55;
+const MAX_STREET_WIDTH = 30;
 const MAX_FETCHES = 3;
 
 export function originFromBbox(bbox) {
@@ -230,6 +233,116 @@ export function createWaterMesh(rings, bounds) {
   return group;
 }
 
+function cleanCenterline(points) {
+  const cleaned = [];
+  for (const point of points) {
+    const last = cleaned[cleaned.length - 1];
+    if (!last || Math.hypot(point[0] - last[0], point[1] - last[1]) > 0.05) cleaned.push(point);
+  }
+  let closed = false;
+  if (
+    cleaned.length >= 3 &&
+    Math.hypot(cleaned[0][0] - cleaned[cleaned.length - 1][0], cleaned[0][1] - cleaned[cleaned.length - 1][1]) <= 0.05
+  ) {
+    cleaned.pop();
+    closed = true;
+  }
+  return { points: cleaned, closed };
+}
+
+function leftNormal(start, end) {
+  const dx = end[0] - start[0];
+  const dy = end[1] - start[1];
+  const length = Math.hypot(dx, dy) || 1;
+  return [-dy / length, dx / length];
+}
+
+function leftOffsets(points, closed) {
+  const count = points.length;
+  const at = (index) => points[((index % count) + count) % count];
+  const offsets = [];
+  for (let index = 0; index < count; index += 1) {
+    if (!closed && index === 0) {
+      offsets.push(leftNormal(points[0], points[1]));
+      continue;
+    }
+    if (!closed && index === count - 1) {
+      offsets.push(leftNormal(points[count - 2], points[count - 1]));
+      continue;
+    }
+    const incoming = leftNormal(closed ? at(index - 1) : points[index - 1], points[index]);
+    const outgoing = leftNormal(points[index], closed ? at(index + 1) : points[index + 1]);
+    const mx = incoming[0] + outgoing[0];
+    const my = incoming[1] + outgoing[1];
+    const length = Math.hypot(mx, my);
+    if (length < 1e-6) {
+      offsets.push(incoming);
+      continue;
+    }
+    const unit = [mx / length, my / length];
+    const dot = incoming[0] * unit[0] + incoming[1] * unit[1];
+    offsets.push(dot < 0.5 ? incoming : [unit[0] / dot, unit[1] / dot]);
+  }
+  return offsets;
+}
+
+/** Dark gray street ribbons in tile-local space. Bridges sit above the water. */
+export function createStreetMesh(roads, bounds) {
+  const positions = [];
+  const indices = [];
+  for (const road of roads || []) {
+    const projected = [];
+    for (const pair of road?.points || []) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      if (!Number.isFinite(pair[0]) || !Number.isFinite(pair[1])) continue;
+      const local = lonLatToTileLocal(pair[0], pair[1], bounds);
+      projected.push([local.east, local.north]);
+    }
+    const { points, closed } = cleanCenterline(projected);
+    if (points.length < 2) continue;
+    const width = Math.min(MAX_STREET_WIDTH, Math.max(Number(road.width) || 0.5, 0.5));
+    const half = width / 2;
+    const elevation = road.bridge ? BRIDGE_Y : STREET_Y;
+    const base = positions.length / 3;
+    const offsets = leftOffsets(points, closed);
+    points.forEach(([east, north], index) => {
+      const [nx, ny] = offsets[index];
+      positions.push(east + nx * half, elevation, -(north + ny * half));
+      positions.push(east - nx * half, elevation, -(north - ny * half));
+    });
+    const segmentCount = closed ? points.length : points.length - 1;
+    for (let index = 0; index < segmentCount; index += 1) {
+      const next = (index + 1) % points.length;
+      const leftIndex = base + index * 2;
+      const rightIndex = leftIndex + 1;
+      const nextLeft = base + next * 2;
+      const nextRight = nextLeft + 1;
+      indices.push(leftIndex, rightIndex, nextLeft, rightIndex, nextRight, nextLeft);
+    }
+  }
+
+  const group = new THREE.Group();
+  group.name = "streets";
+  if (!indices.length) return group;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  const mesh = new THREE.Mesh(
+    geometry,
+    new THREE.MeshStandardMaterial({
+      name: "streets",
+      color: ROAD_COLOR,
+      roughness: 0.92,
+      metalness: 0,
+      side: THREE.DoubleSide,
+    }),
+  );
+  mesh.name = "streets";
+  group.add(mesh);
+  return group;
+}
+
 /** Instanced trunks and crowns for OSM tree points. */
 export function createTreeMesh(trees, bounds) {
   const group = new THREE.Group();
@@ -401,7 +514,8 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
       ground.name = "ground";
       const water = createWaterMesh(meta.water, bounds);
       const trees = createTreeMesh(meta.trees, bounds);
-      group.add(ground, gltf.scene, water, trees);
+      const streets = createStreetMesh(meta.basemap?.roads, bounds);
+      group.add(ground, gltf.scene, water, streets, trees);
       const record = {
         group,
         ground,
