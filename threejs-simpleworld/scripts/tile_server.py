@@ -1,7 +1,9 @@
 """Serve camera-driven 3D tiles built by scripts/build_district1.py.
 
 The viewer proxies ``/api`` to this process. A tile is built once, then read
-from ``.cache/tiles``. Two Overpass downloads may run at a time.
+from ``.cache/tiles/v2``. Two Overpass downloads may run at a time.
+``v2`` tiles store buildings and streets in the GLB. Water and trees are in
+the JSON, so an older cache entry is not reused.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ HOST = "127.0.0.1"
 PORT = 8765
 TILE_ZOOM_MIN = 14
 TILE_ZOOM_MAX = 16
-CACHE_DIR = ROOT / ".cache" / "tiles"
+CACHE_DIR = ROOT / ".cache" / "tiles" / "v2"
 TILE_PATH = re.compile(r"^/api/tiles/(\d+)/(\d+)/(\d+)\.(glb|json)$")
 
 _TILE_LOCKS_GUARD = threading.Lock()

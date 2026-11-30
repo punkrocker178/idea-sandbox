@@ -9,7 +9,7 @@ import { SESSION_BBOX, createTileStreamer } from "./tile_streamer.js";
 const READY_STATUS =
   "Dark gray streets, blue water, and green trees follow OpenStreetMap. Switch to Map for residential blocks, grass, parks, and sidewalks. Houses it does not map come from the Global Building Atlas.";
 const LIVE_READY =
-  "Live Stream draws the tiles around the camera. Streets, water, and trees follow OpenStreetMap. Houses it does not map come from the Global Building Atlas.";
+  "Live Stream loads building tiles after the camera stops. Water and trees are drawn in the view. Streets follow OpenStreetMap. Houses it does not map come from the Global Building Atlas.";
 const IDLE_HINT = "Use Fly or press F. Mark reads latitude and longitude from the district map.";
 const MARK_HINT = "Click the city. The pin uses the map latitude and longitude.";
 const FLY_HINT = "Fly: WASD move, mouse looks, Q/E or Space/Ctrl height, Shift faster. Esc returns to orbit.";

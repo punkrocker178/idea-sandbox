@@ -10,6 +10,14 @@ export const SESSION_BBOX = [106.6816889, 10.753519, 106.7151954, 10.7969493];
 export const STREAM_ZOOM = 15;
 export const LOAD_RADIUS = 1;
 export const KEEP_RADIUS = 2;
+/** Wait this long after the last real camera move before requesting tiles. */
+export const STREAM_SETTLE_MS = 400;
+/** Motion smaller than this, in metres, counts as stopped. */
+export const STREAM_MOVE_METRES = 1;
+const WATER_COLOR = "#2a6cb3";
+const TREE_COLOR = "#3c8f4a";
+const WATER_Y = 0.35;
+const TREE_Y = 0.25;
 const MAX_FETCHES = 3;
 
 export function originFromBbox(bbox) {
@@ -150,11 +158,122 @@ function localGround(bounds) {
 }
 
 function disposeTileObject(group) {
+  const materials = new Set();
   group.traverse((child) => {
     child.geometry?.dispose();
     const list = Array.isArray(child.material) ? child.material : [child.material];
-    for (const material of list) material?.dispose();
+    for (const material of list) {
+      if (material) materials.add(material);
+    }
   });
+  for (const material of materials) material.dispose();
+}
+
+/** Metres from the tile centre. +X east, +Z south, matching the building GLB. */
+export function lonLatToTileLocal(lon, lat, bounds) {
+  const center = tileCenter(bounds);
+  const { mLon, mLat } = metersPerDegree(center.lat);
+  return {
+    x: (lon - center.lon) * mLon,
+    z: -((lat - center.lat) * mLat),
+    east: (lon - center.lon) * mLon,
+    north: (lat - center.lat) * mLat,
+  };
+}
+
+function openRing(ring) {
+  if (!Array.isArray(ring) || ring.length < 3) return null;
+  const last = ring.length - 1;
+  const closed = ring[0][0] === ring[last][0] && ring[0][1] === ring[last][1];
+  const body = closed ? ring.slice(0, -1) : ring.slice();
+  return body.length >= 3 ? body : null;
+}
+
+function traceRing(path, ring, bounds) {
+  ring.forEach(([lon, lat], index) => {
+    const { east, north } = lonLatToTileLocal(lon, lat, bounds);
+    if (index === 0) path.moveTo(east, north);
+    else path.lineTo(east, north);
+  });
+}
+
+/** Flat water polygons in tile-local space, sitting just above the ground. */
+export function createWaterMesh(rings, bounds) {
+  const group = new THREE.Group();
+  group.name = "water";
+  const material = new THREE.MeshStandardMaterial({
+    color: WATER_COLOR,
+    roughness: 0.2,
+    metalness: 0.05,
+    side: THREE.DoubleSide,
+  });
+  for (const feature of rings || []) {
+    const outer = openRing(feature?.outer);
+    if (!outer) continue;
+    const shape = new THREE.Shape();
+    traceRing(shape, outer, bounds);
+    for (const hole of feature.holes || []) {
+      const points = openRing(hole);
+      if (!points) continue;
+      const path = new THREE.Path();
+      traceRing(path, points, bounds);
+      shape.holes.push(path);
+    }
+    const geometry = new THREE.ShapeGeometry(shape);
+    geometry.rotateX(-Math.PI / 2);
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.name = "water";
+    mesh.position.y = WATER_Y;
+    group.add(mesh);
+  }
+  if (!group.children.length) material.dispose();
+  return group;
+}
+
+/** Instanced trunks and crowns for OSM tree points. */
+export function createTreeMesh(trees, bounds) {
+  const group = new THREE.Group();
+  group.name = "trees";
+  const list = (trees || []).filter((tree) => Number.isFinite(tree?.lon) && Number.isFinite(tree?.lat));
+  if (!list.length) return group;
+
+  const trunks = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.5, 0.5, 1, 4),
+    new THREE.MeshStandardMaterial({ color: "#5c4632", roughness: 0.9 }),
+    list.length,
+  );
+  const crowns = new THREE.InstancedMesh(
+    new THREE.ConeGeometry(1, 1, 6),
+    new THREE.MeshStandardMaterial({ color: TREE_COLOR, roughness: 0.85 }),
+    list.length,
+  );
+  trunks.name = "tree-trunks";
+  crowns.name = "tree-crowns";
+  trunks.frustumCulled = false;
+  crowns.frustumCulled = false;
+
+  const dummy = new THREE.Object3D();
+  list.forEach((tree, index) => {
+    const local = lonLatToTileLocal(tree.lon, tree.lat, bounds);
+    const height = tree.height > 0 ? tree.height : 6;
+    const radius = tree.radius > 0 ? tree.radius : 2.5;
+    const trunkH = Math.min(2.2, height * 0.38);
+    dummy.position.set(local.x, TREE_Y + trunkH / 2, local.z);
+    dummy.scale.set(0.32, trunkH, 0.32);
+    dummy.rotation.set(0, 0, 0);
+    dummy.updateMatrix();
+    trunks.setMatrixAt(index, dummy.matrix);
+
+    const crownH = height * 0.62;
+    dummy.position.set(local.x, TREE_Y + height * 0.38 + crownH / 2, local.z);
+    dummy.scale.set(radius, crownH, radius);
+    dummy.updateMatrix();
+    crowns.setMatrixAt(index, dummy.matrix);
+  });
+  trunks.instanceMatrix.needsUpdate = true;
+  crowns.instanceMatrix.needsUpdate = true;
+  group.add(trunks, crowns);
+  return group;
 }
 
 export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
@@ -173,6 +292,9 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
   let active = false;
   let groundMode = "satellite";
   let fetching = 0;
+  let anchor = null;
+  let stillSince = 0;
+  let awaitingRest = false;
 
   function applyGround(tile) {
     const texture = groundMode === "map" ? tile.mapTexture : tile.satelliteTexture;
@@ -277,7 +399,9 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
       group.position.set(world.x, 0, world.z);
       const ground = localGround(bounds);
       ground.name = "ground";
-      group.add(ground, gltf.scene);
+      const water = createWaterMesh(meta.water, bounds);
+      const trees = createTreeMesh(meta.trees, bounds);
+      group.add(ground, gltf.scene, water, trees);
       const record = {
         group,
         ground,
@@ -317,13 +441,29 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
     setActive(value) {
       active = Boolean(value);
       root.visible = active;
+      if (!active) {
+        anchor = null;
+        awaitingRest = false;
+      }
     },
     setGroundMode(mode) {
       groundMode = mode === "map" ? "map" : "satellite";
       for (const tile of tiles.values()) applyGround(tile);
     },
-    update(focus) {
+    update(focus, now = performance.now()) {
       if (!active || !focus) return;
+      const moved =
+        !anchor || Math.hypot(focus.x - anchor.x, focus.z - anchor.z) > STREAM_MOVE_METRES;
+      if (moved) {
+        const hadAnchor = anchor != null;
+        anchor = { x: focus.x, z: focus.z };
+        stillSince = now;
+        if (hadAnchor && !awaitingRest) onStatus?.("Camera moving. Tiles load when it stops.");
+        awaitingRest = true;
+        return;
+      }
+      if (!awaitingRest || now - stillSince < STREAM_SETTLE_MS) return;
+      awaitingRest = false;
       const { longitude, latitude } = worldToLonLat(focus.x, focus.z, origin);
       const center = lonLatToTile(longitude, latitude, STREAM_ZOOM);
       const resident = new Set([...tiles.keys(), ...inflight.keys(), ...queued]);

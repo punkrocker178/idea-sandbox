@@ -723,6 +723,13 @@ def _append_tree(positions, normals, indices, east, north, height, radius) -> No
         _add_triangle(positions, normals, indices, underside, ring[nxt], ring[index])
 
 
+def _tree_metrics(tree) -> tuple[float, float]:
+    """Height and canopy radius in metres. Missing OSM tags use a small tree."""
+    height = float(tree.height_m) if tree.height_m and tree.height_m > 0 else 6.0
+    radius = float(tree.canopy_radius_m) if tree.canopy_radius_m and tree.canopy_radius_m > 0 else 2.5
+    return height, radius
+
+
 def tree_surface(city: o3.CityModel3D):
     """One mesh for every OSM natural=tree node."""
     project = _local_projector(city)
@@ -730,8 +737,7 @@ def tree_surface(city: o3.CityModel3D):
     normals: list[tuple[float, float, float]] = []
     indices: list[int] = []
     for tree in city.trees:
-        height = float(tree.height_m) if tree.height_m and tree.height_m > 0 else 6.0
-        radius = float(tree.canopy_radius_m) if tree.canopy_radius_m and tree.canopy_radius_m > 0 else 2.5
+        height, radius = _tree_metrics(tree)
         east, north = project(tree.lon, tree.lat)
         _append_tree(positions, normals, indices, east, north, height, radius)
     return positions, normals, indices
@@ -803,20 +809,34 @@ def _append_surface(gltf, binary, positions, indices, name, color, metallic, rou
         gltf["buffers"] = [{"byteLength": 0}]
 
 
-def export_district_glb(city: o3.CityModel3D, rings, output_path: Path) -> None:
-    """Write building solids, water, trees, and street ribbons."""
+def export_district_glb(
+    city: o3.CityModel3D,
+    rings,
+    output_path: Path,
+    *,
+    include=("water", "trees", "streets"),
+) -> None:
+    """Write building solids plus the named extra surfaces.
+
+    Streamed tiles pass ``include=("streets",)``. Water and trees stay out of
+    that GLB so the viewer can draw them from the tile JSON.
+    """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     city.to_glb(str(output_path))
+    wanted = set(include)
     surfaces = []
-    river_positions, river_indices = _river_surface(city, rings)
-    if river_indices:
-        surfaces.append((river_positions, river_indices, "water", RIVER_COLOR, 0.05, 0.2, None))
-    tree_positions, tree_normals, tree_indices = tree_surface(city)
-    if tree_indices:
-        surfaces.append((tree_positions, tree_indices, "trees", TREE_COLOR, 0.0, 0.85, tree_normals))
-    street_positions, street_indices = street_surface(city)
-    if street_indices:
-        surfaces.append((street_positions, street_indices, "streets", STREET_COLOR, 0.0, 0.92, None))
+    if "water" in wanted:
+        river_positions, river_indices = _river_surface(city, rings)
+        if river_indices:
+            surfaces.append((river_positions, river_indices, "water", RIVER_COLOR, 0.05, 0.2, None))
+    if "trees" in wanted:
+        tree_positions, tree_normals, tree_indices = tree_surface(city)
+        if tree_indices:
+            surfaces.append((tree_positions, tree_indices, "trees", TREE_COLOR, 0.0, 0.85, tree_normals))
+    if "streets" in wanted:
+        street_positions, street_indices = street_surface(city)
+        if street_indices:
+            surfaces.append((street_positions, street_indices, "streets", STREET_COLOR, 0.0, 0.92, None))
     if not surfaces:
         return
 
@@ -995,24 +1015,50 @@ def assemble_tile_city(tile_bbox, payload: dict, records):
 
 
 def _glb_bytes(city: o3.CityModel3D, rings) -> bytes:
-    """Export a city to GLB bytes without touching the static district file."""
+    """Export a streamed tile: buildings and street ribbons, not water or trees."""
     handle, name = tempfile.mkstemp(suffix=".glb")
     os.close(handle)
     path = Path(name)
     try:
-        export_district_glb(city, rings, path)
+        export_district_glb(city, rings, path, include=("streets",))
         return path.read_bytes()
     finally:
         path.unlink(missing_ok=True)
 
 
-def tile_metadata(city: o3.CityModel3D, basemap: dict, tile_bbox) -> dict:
+def tree_features(city: o3.CityModel3D) -> list[dict]:
+    """Tree points the viewer extrudes. Coordinates are WGS84, sizes are metres."""
+    features = []
+    for tree in city.trees:
+        height, radius = _tree_metrics(tree)
+        features.append(
+            {
+                "lon": round(float(tree.lon), 6),
+                "lat": round(float(tree.lat), 6),
+                "height": round(height, 2),
+                "radius": round(radius, 2),
+            }
+        )
+    return features
+
+
+def water_features(rings) -> list[dict]:
+    """Water polygons the viewer triangulates, clipped to the tile."""
+    return [
+        {"outer": _round_ring(outer), "holes": [_round_ring(hole) for hole in holes]}
+        for outer, holes in rings
+    ]
+
+
+def tile_metadata(city: o3.CityModel3D, basemap: dict, tile_bbox, rings) -> dict:
     """JSON document served beside a tile GLB."""
     return {
         "bbox": list(_bbox_tuple(tile_bbox)),
         "building_count": city.building_count,
         "street_count": len(_drawn_streets(city)),
         "tree_count": city.tree_count,
+        "trees": tree_features(city),
+        "water": water_features(rings),
         "basemap": basemap,
     }
 
@@ -1035,7 +1081,7 @@ def build_tile_bundle(tile_bbox, payload=None, records=None):
     if records is None:
         records = fetch_atlas_records(padded)
     city, rings, basemap = assemble_tile_city(tile, payload, records)
-    return _glb_bytes(city, rings), tile_metadata(city, basemap, tile)
+    return _glb_bytes(city, rings), tile_metadata(city, basemap, tile, rings)
 
 
 def write_outputs(city: o3.CityModel3D, rings) -> None:

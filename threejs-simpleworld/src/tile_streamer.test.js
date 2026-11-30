@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import * as THREE from "three";
 
 import { mapLonLat } from "./imagery.js";
 import {
   KEEP_RADIUS,
   LOAD_RADIUS,
   SESSION_BBOX,
+  STREAM_SETTLE_MS,
+  createTileStreamer,
+  createTreeMesh,
+  createWaterMesh,
   lonLatToTile,
   lonLatToWorld,
   originFromBbox,
@@ -55,4 +60,74 @@ test("the load radius is a 3 by 3 block and the keep radius holds the ring outsi
   assert.equal(plan.drop.includes("15/102/200"), false);
   assert.equal(plan.drop.includes("15/104/200"), true);
   assert.equal(plan.keepKeys.has("15/102/200"), true);
+});
+
+test("a pond becomes a water mesh above the ground", () => {
+  const bounds = { lonWest: 106.7, lonEast: 106.71, latSouth: 10.77, latNorth: 10.78 };
+  const group = createWaterMesh(
+    [
+      {
+        outer: [
+          [106.702, 10.772],
+          [106.704, 10.772],
+          [106.704, 10.774],
+          [106.702, 10.774],
+          [106.702, 10.772],
+        ],
+        holes: [],
+      },
+    ],
+    bounds,
+  );
+  assert.equal(group.children.length, 1);
+  assert.ok(group.children[0].position.y > 0.2);
+  group.children[0].geometry.computeBoundingBox();
+  const box = group.children[0].geometry.boundingBox;
+  assert.ok(box.max.x > box.min.x);
+  assert.ok(box.max.z !== box.min.z);
+});
+
+test("a tree at the tile centre stands on the local origin", () => {
+  const tile = lonLatToTile(ORIGIN.lon, ORIGIN.lat, 15);
+  const bounds = tileToBbox(tile.z, tile.x, tile.y);
+  const lon = (bounds.lonWest + bounds.lonEast) / 2;
+  const lat = (bounds.latSouth + bounds.latNorth) / 2;
+  const group = createTreeMesh([{ lon, lat, height: 6, radius: 2.5 }], bounds);
+  const trunks = group.getObjectByName("tree-trunks");
+  const matrix = new THREE.Matrix4();
+  trunks.getMatrixAt(0, matrix);
+  const position = new THREE.Vector3().setFromMatrixPosition(matrix);
+  assert.ok(Math.abs(position.x) < 0.05);
+  assert.ok(Math.abs(position.z) < 0.05);
+  assert.ok(position.y > 0.25);
+});
+
+test("tile requests wait until the camera has stopped", async () => {
+  const requested = [];
+  const previous = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    requested.push(String(url));
+    return { ok: false, status: 503 };
+  };
+  const scene = new THREE.Scene();
+  const streamer = createTileStreamer({ scene, bbox: SESSION_BBOX });
+  streamer.setActive(true);
+  try {
+    streamer.update({ x: 0, z: 0 }, 0);
+    streamer.update({ x: 40, z: 0 }, 100);
+    streamer.update({ x: 40, z: 0 }, 100 + STREAM_SETTLE_MS - 1);
+    assert.equal(requested.length, 0);
+
+    streamer.update({ x: 40.2, z: 0 }, 100 + STREAM_SETTLE_MS);
+    assert.ok(requested.some((url) => url.endsWith(".glb")));
+    assert.ok(requested.some((url) => url.endsWith(".json")));
+
+    const afterRest = requested.length;
+    streamer.update({ x: 80, z: 0 }, 1000);
+    streamer.update({ x: 80, z: 0 }, 1000 + STREAM_SETTLE_MS - 1);
+    assert.equal(requested.length, afterRest);
+  } finally {
+    streamer.dispose();
+    globalThis.fetch = previous;
+  }
 });
