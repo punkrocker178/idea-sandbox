@@ -8,6 +8,7 @@ import {
   LOAD_RADIUS,
   SESSION_BBOX,
   STREAM_SETTLE_MS,
+  createBuildingMesh,
   createStreetMesh,
   createTileStreamer,
   createTreeMesh,
@@ -61,6 +62,33 @@ test("the load radius is a 3 by 3 block and the keep radius holds the ring outsi
   assert.equal(plan.drop.includes("15/102/200"), false);
   assert.equal(plan.drop.includes("15/104/200"), true);
   assert.equal(plan.keepKeys.has("15/102/200"), true);
+});
+
+test("a footprint extrudes to its height in tile-local metres", () => {
+  const bounds = { lonWest: 106.7, lonEast: 106.71, latSouth: 10.77, latNorth: 10.78 };
+  const group = createBuildingMesh(
+    [
+      {
+        base: 4,
+        height: 18,
+        outer: [
+          [106.702, 10.772],
+          [106.704, 10.772],
+          [106.704, 10.774],
+          [106.702, 10.774],
+          [106.702, 10.772],
+        ],
+      },
+    ],
+    bounds,
+  );
+  const mesh = group.children[0];
+  mesh.geometry.computeBoundingBox();
+  const box = mesh.geometry.boundingBox;
+  assert.ok(Math.abs(box.min.y - 4) < 1e-4);
+  assert.ok(Math.abs(box.max.y - 18) < 1e-4);
+  assert.ok(box.max.x > box.min.x);
+  assert.ok(box.max.z > box.min.z);
 });
 
 test("a pond becomes a water mesh above the ground", () => {
@@ -141,8 +169,8 @@ test("tile requests wait until the camera has stopped", async () => {
     assert.equal(requested.length, 0);
 
     streamer.update({ x: 40.2, z: 0 }, 100 + STREAM_SETTLE_MS);
-    assert.ok(requested.some((url) => url.endsWith(".glb")));
     assert.ok(requested.some((url) => url.endsWith(".json")));
+    assert.equal(requested.some((url) => url.endsWith(".glb")), false);
 
     const afterRest = requested.length;
     streamer.update({ x: 80, z: 0 }, 1000);

@@ -9,7 +9,8 @@ from scripts.build_district1 import (
     DISTRICT1_BBOX,
     apply_surveyed_heights,
     assemble_tile_city,
-    build_tile_bundle,
+    build_tile_document,
+    build_tile_documents,
     city_from_overpass,
     district_overpass_query,
     export_district_glb,
@@ -340,23 +341,19 @@ def test_adjacent_tiles_keep_each_building_once():
             assert in_half_open_bbox(lon, lat, tile)
 
 
-def test_a_water_tile_with_no_buildings_still_writes_a_glb():
+def test_a_water_tile_with_no_buildings_still_returns_water():
     tile = (106.70, 10.77, 106.71, 10.78)
     pond = _closed_way(30, 106.702, 10.772, 106.704, 10.774, {"natural": "water"})
-    glb, meta = build_tile_bundle(tile, payload={"elements": pond}, records=[])
-    gltf = _gltf_json(glb)
-    names = [material["name"] for material in gltf.get("materials", [])]
+    meta = build_tile_document(tile, {"elements": pond})
 
     assert meta["building_count"] == 0
+    assert meta["buildings"] == []
     assert meta["bbox"] == list(tile)
     assert meta["water"]
     assert meta["water"][0]["outer"][0] == [106.702, 10.772]
-    assert "water" not in names
-    assert "trees" not in names
-    assert "streets" not in names
 
 
-def test_streamed_tile_leaves_streets_water_and_trees_out_of_the_glb():
+def test_streamed_tile_sends_buildings_streets_water_and_trees_as_json():
     tile = (106.70, 10.77, 106.71, 10.78)
     building = _closed_way(1, 106.702, 10.772, 106.703, 10.773, {"building": "yes", "height": "10"})
     pond = _closed_way(30, 106.705, 10.775, 106.706, 10.776, {"natural": "water"})
@@ -372,13 +369,12 @@ def test_streamed_tile_leaves_streets_water_and_trees_out_of_the_glb():
         [(106.701, 10.7745), (106.708, 10.7745)],
         {"highway": "primary", "bridge": "yes", "lanes": "4"},
     )
-    glb, meta = build_tile_bundle(
-        tile, payload={"elements": building + pond + [tree] + bridge}, records=[]
-    )
-    gltf = _gltf_json(glb)
-    names = [material["name"] for material in gltf.get("materials", [])]
+    meta = build_tile_document(tile, {"elements": building + pond + [tree] + bridge})
 
     assert meta["building_count"] >= 1
+    assert meta["buildings"][0]["height"] == 10
+    assert meta["buildings"][0]["base"] == 0
+    assert [106.702, 10.772] in meta["buildings"][0]["outer"]
     assert meta["tree_count"] == 1
     assert meta["street_count"] == 1
     assert meta["trees"] == [{"lon": 106.704, "lat": 10.774, "height": 6.0, "radius": 2.5}]
@@ -390,9 +386,18 @@ def test_streamed_tile_leaves_streets_water_and_trees_out_of_the_glb():
             "points": [[106.701, 10.7745], [106.708, 10.7745]],
         }
     ]
-    assert "water" not in names
-    assert "trees" not in names
-    assert "streets" not in names
+
+
+def test_one_payload_fills_each_tile_document():
+    west = _closed_way(1, 106.702, 10.772, 106.704, 10.774, {"building": "yes", "height": "10"})
+    east = _closed_way(2, 106.712, 10.772, 106.714, 10.774, {"building": "yes", "height": "8"})
+    tile_a = (106.70, 10.77, 106.71, 10.78)
+    tile_b = (106.71, 10.77, 106.72, 10.78)
+    docs = build_tile_documents([tile_a, tile_b], payload={"elements": west + east})
+
+    assert [doc["building_count"] for doc in docs] == [1, 1]
+    assert docs[0]["buildings"][0]["height"] == 10
+    assert docs[1]["buildings"][0]["height"] == 8
 
 
 def test_footpaths_do_not_block_atlas_buildings():

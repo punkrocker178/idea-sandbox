@@ -1,7 +1,6 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
-import { ROAD_COLOR, applyStreetColor, createBasemapCanvas } from "./basemap.js";
+import { ROAD_COLOR, createBasemapCanvas } from "./basemap.js";
 import { metersPerDegree, stitchSatellite } from "./imagery.js";
 
 /** District 1 box. The live and static views share its centre as the world origin. */
@@ -16,6 +15,7 @@ export const STREAM_SETTLE_MS = 400;
 export const STREAM_MOVE_METRES = 1;
 const WATER_COLOR = "#2a6cb3";
 const TREE_COLOR = "#3c8f4a";
+const BUILDING_COLOR = "#d7cfc3";
 const WATER_Y = 0.35;
 const TREE_Y = 0.25;
 const STREET_Y = 0.12;
@@ -115,16 +115,6 @@ export function planTileSet(center, residentKeys, { loadRadius = LOAD_RADIUS, ke
   return { load, drop, keepKeys };
 }
 
-function recolorStreets(root) {
-  const materials = [];
-  root.traverse((child) => {
-    if (!child.isMesh || !child.material) return;
-    const list = Array.isArray(child.material) ? child.material : [child.material];
-    materials.push(...list);
-  });
-  applyStreetColor(materials, ROAD_COLOR);
-}
-
 function textureFromCanvas(canvas) {
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
@@ -190,6 +180,89 @@ function openRing(ring) {
   const closed = ring[0][0] === ring[last][0] && ring[0][1] === ring[last][1];
   const body = closed ? ring.slice(0, -1) : ring.slice();
   return body.length >= 3 ? body : null;
+}
+
+function ringVectors(ring, bounds) {
+  const open = openRing(ring);
+  if (!open) return null;
+  return open.map(([lon, lat]) => {
+    const { east, north } = lonLatToTileLocal(lon, lat, bounds);
+    return new THREE.Vector2(east, north);
+  });
+}
+
+function pushBuildingVertex(positions, east, y, north) {
+  positions.push(east, y, -north);
+}
+
+/** One LOD1 mesh for every footprint. `height` is the roof, `base` the floor. */
+export function createBuildingMesh(buildings, bounds) {
+  const positions = [];
+  const indices = [];
+  for (const building of buildings || []) {
+    const outer = ringVectors(building?.outer, bounds);
+    if (!outer || outer.length < 3) continue;
+    const holes = [];
+    for (const hole of building.holes || []) {
+      const ring = ringVectors(hole, bounds);
+      if (ring && ring.length >= 3) holes.push(ring);
+    }
+    let faces;
+    try {
+      faces = THREE.ShapeUtils.triangulateShape(outer, holes);
+    } catch {
+      continue;
+    }
+    if (!faces?.length) continue;
+    const base = Number.isFinite(building.base) ? building.base : 0;
+    const height = Number(building.height);
+    const top = Number.isFinite(height) && height > base ? height : base + 3;
+    const rings = [outer, ...holes];
+    const ringStarts = [];
+    const floorIndex = positions.length / 3;
+    for (const ring of rings) {
+      ringStarts.push(positions.length / 3);
+      for (const point of ring) pushBuildingVertex(positions, point.x, base, point.y);
+    }
+    const topShift = positions.length / 3 - floorIndex;
+    for (const ring of rings) {
+      for (const point of ring) pushBuildingVertex(positions, point.x, top, point.y);
+    }
+    for (const [a, b, c] of faces) {
+      indices.push(floorIndex + a + topShift, floorIndex + b + topShift, floorIndex + c + topShift);
+      indices.push(floorIndex + a, floorIndex + c, floorIndex + b);
+    }
+    rings.forEach((ring, ringIndex) => {
+      const start = ringStarts[ringIndex];
+      for (let index = 0; index < ring.length; index += 1) {
+        const next = (index + 1) % ring.length;
+        const a = start + index;
+        const b = start + next;
+        indices.push(a, b, b + topShift, a, b + topShift, a + topShift);
+      }
+    });
+  }
+
+  const group = new THREE.Group();
+  group.name = "buildings";
+  if (!indices.length) return group;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  const mesh = new THREE.Mesh(
+    geometry,
+    new THREE.MeshStandardMaterial({
+      name: "buildings",
+      color: BUILDING_COLOR,
+      roughness: 0.85,
+      metalness: 0,
+      side: THREE.DoubleSide,
+    }),
+  );
+  mesh.name = "buildings";
+  group.add(mesh);
+  return group;
 }
 
 function traceRing(path, ring, bounds) {
@@ -396,7 +469,6 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
   root.visible = false;
   scene.add(root);
 
-  const loader = new GLTFLoader();
   const tiles = new Map();
   const inflight = new Map();
   const queued = new Set();
@@ -480,30 +552,18 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
     }
   }
 
-  function parseGltf(buffer) {
-    return new Promise((resolve, reject) => {
-      loader.parse(buffer, "", resolve, reject);
-    });
-  }
-
   async function start(tile) {
     const key = tileKey(tile);
     const controller = new AbortController();
     inflight.set(key, controller);
     fetching += 1;
     try {
-      const [modelResponse, metaResponse] = await Promise.all([
-        fetch(`/api/tiles/${key}.glb`, { signal: controller.signal }),
-        fetch(`/api/tiles/${key}.json`, { signal: controller.signal }),
-      ]);
-      if (!modelResponse.ok || !metaResponse.ok) {
-        throw new Error(`Tile ${key} failed (${modelResponse.status})`);
+      const metaResponse = await fetch(`/api/tiles/${key}.json`, { signal: controller.signal });
+      if (!metaResponse.ok) {
+        throw new Error(`Tile ${key} failed (${metaResponse.status})`);
       }
-      const [buffer, meta] = await Promise.all([modelResponse.arrayBuffer(), metaResponse.json()]);
+      const meta = await metaResponse.json();
       if (controller.signal.aborted || !wanted.has(key)) return;
-      const gltf = await parseGltf(buffer);
-      if (controller.signal.aborted || !wanted.has(key)) return;
-      recolorStreets(gltf.scene);
       const bounds = tileToBbox(tile.z, tile.x, tile.y);
       const center = tileCenter(bounds);
       const world = lonLatToWorld(center.lon, center.lat, origin);
@@ -512,10 +572,11 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
       group.position.set(world.x, 0, world.z);
       const ground = localGround(bounds);
       ground.name = "ground";
+      const buildings = createBuildingMesh(meta.buildings, bounds);
       const water = createWaterMesh(meta.water, bounds);
       const trees = createTreeMesh(meta.trees, bounds);
       const streets = createStreetMesh(meta.basemap?.roads, bounds);
-      group.add(ground, gltf.scene, water, streets, trees);
+      group.add(ground, buildings, water, streets, trees);
       const record = {
         group,
         ground,

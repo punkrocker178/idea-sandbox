@@ -2,7 +2,7 @@
 
 import math
 
-from scripts.tile_server import tile_to_bbox, tile_zoom_allowed
+from scripts.tile_server import neighborhood_tiles, tile_to_bbox, tile_zoom_allowed
 
 
 def test_zoom_0_covers_the_world_short_of_the_poles():
@@ -26,6 +26,14 @@ def test_district_centre_lies_inside_its_zoom_15_tile():
     assert west <= lon < east
     assert south <= lat <= north
     assert east - west == 360 / n
+
+
+def test_a_neighbourhood_is_the_centre_tile_plus_its_eight_neighbours():
+    tiles = neighborhood_tiles(15, 100, 200)
+    assert tiles[0] == (15, 100, 200)
+    assert len(tiles) == 9
+    assert (15, 101, 201) in tiles
+    assert (15, 102, 200) not in tiles
 
 
 def test_live_stream_zooms_are_14_through_16():

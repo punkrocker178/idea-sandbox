@@ -12,10 +12,8 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import struct
 import sys
-import tempfile
 import unicodedata
 from dataclasses import replace
 from pathlib import Path
@@ -818,8 +816,8 @@ def export_district_glb(
 ) -> None:
     """Write building solids plus the named extra surfaces.
 
-    Streamed tiles pass ``include=()``. Streets, water, and trees stay out of
-    that GLB so the viewer can draw them from the tile JSON.
+    The static district model uses the default. Live tiles do not call this;
+    the viewer extrudes footprints from the tile JSON.
     """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     city.to_glb(str(output_path))
@@ -1015,19 +1013,27 @@ def assemble_tile_city(tile_bbox, payload: dict, records):
     return city, rings, basemap
 
 
-def _glb_bytes(city: o3.CityModel3D, rings) -> bytes:
-    """Export a streamed tile of building solids only.
-
-    Streets, water, and trees are sent as JSON and drawn by the viewer.
-    """
-    handle, name = tempfile.mkstemp(suffix=".glb")
-    os.close(handle)
-    path = Path(name)
-    try:
-        export_district_glb(city, rings, path, include=())
-        return path.read_bytes()
-    finally:
-        path.unlink(missing_ok=True)
+def building_features(city: o3.CityModel3D) -> list[dict]:
+    """Footprints the viewer extrudes. Heights are metres above the ground."""
+    features = []
+    for building in city.buildings:
+        outer = building.footprint or []
+        if len(outer) < 3:
+            continue
+        base = float(building.min_height_m or 0)
+        height = float(building.height_m or 0)
+        if height <= base:
+            height = base + 3.2
+        feature = {
+            "base": round(base, 2),
+            "height": round(height, 2),
+            "outer": _round_ring(outer),
+        }
+        holes = [_round_ring(hole) for hole in (building.holes or []) if len(hole) >= 3]
+        if holes:
+            feature["holes"] = holes
+        features.append(feature)
+    return features
 
 
 def tree_features(city: o3.CityModel3D) -> list[dict]:
@@ -1055,10 +1061,11 @@ def water_features(rings) -> list[dict]:
 
 
 def tile_metadata(city: o3.CityModel3D, basemap: dict, tile_bbox, rings) -> dict:
-    """JSON document served beside a tile GLB."""
+    """JSON document for one streamed tile. The viewer extrudes the buildings."""
     return {
         "bbox": list(_bbox_tuple(tile_bbox)),
         "building_count": city.building_count,
+        "buildings": building_features(city),
         "street_count": len(_drawn_streets(city)),
         "tree_count": city.tree_count,
         "trees": tree_features(city),
@@ -1067,25 +1074,41 @@ def tile_metadata(city: o3.CityModel3D, basemap: dict, tile_bbox, rings) -> dict
     }
 
 
-def build_tile_bundle(tile_bbox, payload=None, records=None):
-    """Return ``(glb_bytes, metadata)`` for one streamed tile.
+def build_tile_document(tile_bbox, payload, records=None) -> dict:
+    """Turn an Overpass document into the JSON for one tile.
 
-    ``payload`` and ``records`` skip the network when a caller already has them.
+    ``records`` are optional Atlas rows. The live server passes none, so a tile
+    does not wait on the Global Building Atlas.
     """
     tile = _bbox_tuple(tile_bbox)
-    padded = expand_bbox(tile)
+    city, rings, basemap = assemble_tile_city(tile, payload, records or [])
+    return tile_metadata(city, basemap, tile, rings)
+
+
+def build_tile_documents(tile_bboxes, payload=None) -> list[dict]:
+    """Build every tile from one Overpass download.
+
+    The download covers the union of the tiles plus the usual neighbour pad.
+    Pass ``payload`` to skip the network.
+    """
+    boxes = [_bbox_tuple(bbox) for bbox in tile_bboxes]
+    if not boxes:
+        return []
     if payload is None:
-        print(f"Querying Overpass for tile {tile}…", flush=True)
+        union = (
+            min(box[0] for box in boxes),
+            min(box[1] for box in boxes),
+            max(box[2] for box in boxes),
+            max(box[3] for box in boxes),
+        )
+        print(f"Querying Overpass for {len(boxes)} tiles {union}…", flush=True)
         payload = query_overpass(
-            tile_overpass_query(padded),
+            tile_overpass_query(expand_bbox(union)),
             timeout=220,
             endpoints=OVERPASS_ENDPOINTS,
             use_cache=False,
         )
-    if records is None:
-        records = fetch_atlas_records(padded)
-    city, rings, basemap = assemble_tile_city(tile, payload, records)
-    return _glb_bytes(city, rings), tile_metadata(city, basemap, tile, rings)
+    return [build_tile_document(box, payload) for box in boxes]
 
 
 def write_outputs(city: o3.CityModel3D, rings) -> None:
