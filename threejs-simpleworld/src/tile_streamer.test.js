@@ -87,7 +87,8 @@ test("a footprint extrudes to its height in tile-local metres", () => {
   const box = mesh.geometry.boundingBox;
   assert.ok(Math.abs(box.min.y - 4) < 1e-4);
   assert.ok(Math.abs(box.max.y - 18) < 1e-4);
-  assert.equal(mesh.material.type, "MeshBasicMaterial");
+  assert.equal(mesh.material.type, "MeshLambertMaterial");
+  assert.equal(mesh.material.flatShading, true);
   assert.ok(box.max.x > box.min.x);
   assert.ok(box.max.z > box.min.z);
 });

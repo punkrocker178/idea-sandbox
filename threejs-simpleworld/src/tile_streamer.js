@@ -251,9 +251,10 @@ export function createBuildingMesh(buildings, bounds) {
   geometry.setIndex(indices);
   const mesh = new THREE.Mesh(
     geometry,
-    new THREE.MeshBasicMaterial({
+    new THREE.MeshLambertMaterial({
       name: "buildings",
       color: BUILDING_COLOR,
+      flatShading: true,
       side: THREE.DoubleSide,
     }),
   );
@@ -274,8 +275,9 @@ function traceRing(path, ring, bounds) {
 export function createWaterMesh(rings, bounds) {
   const group = new THREE.Group();
   group.name = "water";
-  const material = new THREE.MeshBasicMaterial({
+  const material = new THREE.MeshLambertMaterial({
     color: WATER_COLOR,
+    flatShading: true,
     side: THREE.DoubleSide,
   });
   for (const feature of rings || []) {
@@ -397,9 +399,10 @@ export function createStreetMesh(roads, bounds) {
   geometry.setIndex(indices);
   const mesh = new THREE.Mesh(
     geometry,
-    new THREE.MeshBasicMaterial({
+    new THREE.MeshLambertMaterial({
       name: "streets",
       color: ROAD_COLOR,
+      flatShading: true,
       side: THREE.DoubleSide,
     }),
   );
@@ -417,12 +420,12 @@ export function createTreeMesh(trees, bounds) {
 
   const trunks = new THREE.InstancedMesh(
     new THREE.CylinderGeometry(0.5, 0.5, 1, 4),
-    new THREE.MeshBasicMaterial({ color: "#5c4632" }),
+    new THREE.MeshLambertMaterial({ color: "#5c4632", flatShading: true }),
     list.length,
   );
   const crowns = new THREE.InstancedMesh(
     new THREE.ConeGeometry(1, 1, 6),
-    new THREE.MeshBasicMaterial({ color: TREE_COLOR }),
+    new THREE.MeshLambertMaterial({ color: TREE_COLOR, flatShading: true }),
     list.length,
   );
   trunks.name = "tree-trunks";
