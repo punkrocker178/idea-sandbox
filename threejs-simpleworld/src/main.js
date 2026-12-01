@@ -4,9 +4,12 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { createFlyControls } from "./fly.js";
 import { applyStreetColor, createBasemapCanvas, ROAD_COLOR } from "./basemap.js";
 import { formatMapCoordinate, mapLonLat, stitchSatellite } from "./imagery.js";
+import { SESSION_BBOX, createTileStreamer } from "./tile_streamer.js";
 
 const READY_STATUS =
   "Dark gray streets, blue water, and green trees follow OpenStreetMap. Switch to Map for residential blocks, grass, parks, and sidewalks. Houses it does not map come from the Global Building Atlas.";
+const LIVE_READY =
+  "Live Stream loads OpenStreetMap tiles after the camera stops. Buildings, streets, water, and trees are drawn in the view.";
 const IDLE_HINT = "Use Fly or press F. Mark reads latitude and longitude from the district map.";
 const MARK_HINT = "Click the city. The pin uses the map latitude and longitude.";
 const FLY_HINT = "Fly: WASD move, mouse looks, Q/E or Space/Ctrl height, Shift faster. Esc returns to orbit.";
@@ -34,18 +37,28 @@ const flySpeedValue = document.querySelector("#fly-speed-value");
 const markListEl = document.querySelector("#mark-list");
 const groundSatelliteButton = document.querySelector("#ground-satellite");
 const groundMapButton = document.querySelector("#ground-map");
+const viewStaticButton = document.querySelector("#view-static");
+const viewLiveButton = document.querySelector("#view-live");
+const titleEl = document.querySelector("#panel h1");
+const placeEl = document.querySelector("#panel .place");
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color("#f5f2eb");
 
+const staticGroup = new THREE.Group();
+staticGroup.name = "static-district";
+scene.add(staticGroup);
+
 const camera = new THREE.PerspectiveCamera(42, 1, 0.5, 40000);
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = false;
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 app.appendChild(renderer.domElement);
 
 scene.add(new THREE.HemisphereLight("#fff8ee", "#c9b9a6", 1.15));
 const sun = new THREE.DirectionalLight("#fff4e0", 1.35);
+sun.castShadow = false;
 sun.position.set(1200, 1800, 600);
 scene.add(sun);
 
@@ -77,6 +90,27 @@ let groundMesh = null;
 let groundMode = "satellite";
 let satelliteTexture = null;
 let mapTexture = null;
+let viewMode = "static";
+let modelReady = false;
+let staticMeta = null;
+
+const liveGround = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const focusScratch = new THREE.Vector3();
+const focusDirection = new THREE.Vector3();
+const tileStreamer = createTileStreamer({
+  scene,
+  bbox: SESSION_BBOX,
+  onStats(stats) {
+    if (viewMode !== "live") return;
+    buildingsEl.textContent = stats.buildings.toLocaleString("en-US");
+    streetsEl.textContent = stats.streets.toLocaleString("en-US");
+    treesEl.textContent = stats.trees.toLocaleString("en-US");
+  },
+  onStatus(message, isError = false) {
+    if (viewMode !== "live") return;
+    setStatus(message === "ready" ? LIVE_READY : message, isError);
+  },
+});
 
 function resize() {
   const width = app.clientWidth || window.innerWidth;
@@ -100,7 +134,7 @@ function frameObject(object, meta) {
   const groundY = box.min.y - 0.2;
   groundMesh = satelliteGround(center.x, center.z, groundSize, groundY);
   groundMesh.name = "ground";
-  scene.add(groundMesh);
+  staticGroup.add(groundMesh);
   if (meta?.bbox) {
     const bounds = groundLonLat(center, groundSize, meta.bbox);
     applySatellite(bounds);
@@ -167,13 +201,29 @@ function showMarkedPoint(point) {
 }
 
 function sampleMap(ndcX, ndcY) {
-  if (!mapBbox || !groundMesh) return null;
+  const bbox = viewMode === "live" ? SESSION_BBOX : mapBbox;
+  if (!bbox) return null;
   pointerNdc.set(ndcX, ndcY);
   raycaster.setFromCamera(pointerNdc, camera);
+  if (viewMode === "live") {
+    const hit = new THREE.Vector3();
+    if (!raycaster.ray.intersectPlane(liveGround, hit)) return null;
+    const { longitude, latitude } = mapLonLat(hit.x, hit.z, bbox);
+    return { longitude, latitude, x: hit.x, y: hit.y, z: hit.z };
+  }
+  if (!groundMesh) return null;
   const hit = raycaster.intersectObject(groundMesh, false)[0];
   if (!hit) return null;
-  const { longitude, latitude } = mapLonLat(hit.point.x, hit.point.z, mapBbox);
+  const { longitude, latitude } = mapLonLat(hit.point.x, hit.point.z, bbox);
   return { longitude, latitude, x: hit.point.x, y: hit.point.y, z: hit.point.z };
+}
+
+function streamFocusPoint() {
+  if (!flying) return focusScratch.copy(controls.target).setY(0);
+  camera.getWorldDirection(focusDirection);
+  if (focusDirection.y >= -1e-4) return focusScratch.set(camera.position.x, 0, camera.position.z);
+  const distance = Math.min(Math.max(-camera.position.y / focusDirection.y, 0), 4000);
+  return focusScratch.copy(camera.position).addScaledVector(focusDirection, distance).setY(0);
 }
 
 function pickMapPoint(event) {
@@ -445,6 +495,60 @@ function showGround() {
 function setGroundMode(mode) {
   groundMode = mode;
   showGround();
+  tileStreamer.setGroundMode(mode);
+}
+
+function restoreStaticStats() {
+  if (!staticMeta) return;
+  if (typeof staticMeta.building_count === "number") {
+    buildingsEl.textContent = staticMeta.building_count.toLocaleString("en-US");
+  }
+  if (typeof staticMeta.street_count === "number") {
+    streetsEl.textContent = staticMeta.street_count.toLocaleString("en-US");
+  }
+  if (typeof staticMeta.tree_count === "number") {
+    treesEl.textContent = staticMeta.tree_count.toLocaleString("en-US");
+  }
+}
+
+async function setViewMode(mode) {
+  if (mode === viewMode) return;
+  if (mode === "live") {
+    setStatus("Checking the tile server…");
+    let healthy = false;
+    try {
+      const response = await fetch("/api/health");
+      healthy = response.ok;
+    } catch {
+      healthy = false;
+    }
+    if (!healthy) {
+      setStatus("Start the Python tile server: npm run tile-server", true);
+      return;
+    }
+    viewMode = "live";
+    staticGroup.visible = false;
+    tileStreamer.setActive(true);
+    tileStreamer.setGroundMode(groundMode);
+    titleEl.textContent = "Live Stream";
+    viewStaticButton.setAttribute("aria-pressed", "false");
+    viewLiveButton.setAttribute("aria-pressed", "true");
+    if (!mapBbox) {
+      mapBbox = SESSION_BBOX;
+      markButton.disabled = false;
+    }
+    setStatus("Streaming tiles 0/9");
+    return;
+  }
+  viewMode = "static";
+  tileStreamer.setActive(false);
+  staticGroup.visible = true;
+  titleEl.textContent = "District 1";
+  placeEl.textContent = "Ho Chi Minh City";
+  viewStaticButton.setAttribute("aria-pressed", "true");
+  viewLiveButton.setAttribute("aria-pressed", "false");
+  restoreStaticStats();
+  setStatus(modelReady ? READY_STATUS : "Loading the city…");
 }
 
 function recolorStreets(root) {
@@ -467,9 +571,9 @@ async function applySatellite(bounds) {
     });
     satelliteTexture = textureFromCanvas(canvas);
     showGround();
-    setStatus(READY_STATUS);
+    if (viewMode === "static") setStatus(READY_STATUS);
   } catch {
-    if (groundMode === "satellite") {
+    if (viewMode === "static" && groundMode === "satellite") {
       setStatus("Satellite tiles failed. Streets are still drawn. Drag to orbit.", true);
     }
   }
@@ -482,7 +586,7 @@ async function loadBasemap(bounds) {
     mapTexture = textureFromCanvas(createBasemapCanvas(await response.json(), bounds));
     showGround();
   } catch {
-    if (groundMode === "map") {
+    if (viewMode === "static" && groundMode === "map") {
       setStatus("Map data failed. Satellite is still available.", true);
     }
   }
@@ -496,6 +600,16 @@ groundSatelliteButton.addEventListener("click", () => {
 groundMapButton.addEventListener("click", () => {
   setGroundMode("map");
   groundMapButton.blur();
+});
+
+viewStaticButton.addEventListener("click", () => {
+  setViewMode("static");
+  viewStaticButton.blur();
+});
+
+viewLiveButton.addEventListener("click", () => {
+  setViewMode("live");
+  viewLiveButton.blur();
 });
 
 function setStatus(message, isError = false) {
@@ -521,6 +635,7 @@ async function loadMeta() {
       mapBbox = meta.bbox;
       markButton.disabled = false;
     }
+    staticMeta = meta;
     return meta;
   } catch {
     return null;
@@ -533,16 +648,18 @@ function loadModel(meta) {
     MODEL_URL,
     (gltf) => {
       recolorStreets(gltf.scene);
-      scene.add(gltf.scene);
+      staticGroup.add(gltf.scene);
       frameObject(gltf.scene, meta);
-      if (!meta?.bbox) setStatus(READY_STATUS);
+      modelReady = true;
+      if (viewMode === "static" && !meta?.bbox) setStatus(READY_STATUS);
     },
     (event) => {
-      if (!event.total) return;
+      if (viewMode === "live" || !event.total) return;
       const percent = Math.round((100 * event.loaded) / event.total);
       setStatus(`Loading buildings ${percent}%`);
     },
     () => {
+      if (viewMode === "live") return;
       setStatus(
         "Could not load public/models/district1.glb. Run npm run model, then refresh.",
         true,
@@ -573,6 +690,12 @@ renderer.setAnimationLoop(() => {
     updateFlyReadout();
   } else {
     controls.update();
+  }
+  if (viewMode === "live") {
+    const focus = streamFocusPoint();
+    tileStreamer.update(focus);
+    const point = mapLonLat(focus.x, focus.z, SESSION_BBOX);
+    placeEl.textContent = `${formatMapCoordinate(point.latitude)}°, ${formatMapCoordinate(point.longitude)}°`;
   }
   scalePins();
   renderer.render(scene, camera);

@@ -21,6 +21,7 @@ from pathlib import Path
 import osm2threejs as o3
 from osm2threejs.exporters import _f32, _local_projector, _srgb_hex_to_linear_rgba
 from shapely import STRtree, make_valid, union_all
+from shapely.geometry import GeometryCollection, LineString, MultiLineString, box
 
 # `npm run model` executes this file, so the project root is not on sys.path yet.
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +39,7 @@ from scripts.atlas_gap import (
     fill_untagged_heights,
     corridor_rings,
     fetch_atlas_records,
+    missing_buildings,
 )
 from osm2threejs.fetcher import OVERPASS_SERVER_TIMEOUT_S, BoundingBox, OsmDataFetcher, query_overpass
 from osm2threejs.geometry import BuildingMesh, _multipolygon_parts, _parse_height, _parse_roof_shape
@@ -49,11 +51,14 @@ DISTRICT1_BBOX = (106.6816889, 10.7535190, 106.7151954, 10.7969493)
 CITY_NAME = "Ho Chi Minh City — District 1"
 THEME = "Editorial Paper"
 
-# Mirrors that responded here. The package defaults (overpass-api.de, kumi,
-# private.coffee) timed out or failed TLS from this environment.
+# Asia extract first. Vietnam is in the Geofabrik Asia database, so a tile
+# query searches that continent instead of the whole planet. The public Asia
+# server is https://ovp.dresel.systems/api-as/interpreter (no API key). Its
+# host is in Germany: there is no public Overpass server in Singapore, and
+# the Japan community server shut down in 2026. France answers if Asia does not.
 OVERPASS_ENDPOINTS = (
+    "https://ovp.dresel.systems/api-as/interpreter",
     "https://overpass.openstreetmap.fr/api/interpreter",
-    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 )
 
 MODEL_PATH = ROOT / "public" / "models" / "district1.glb"
@@ -94,6 +99,9 @@ STREET_Y_M = 0.12
 BRIDGE_Y_M = 0.55
 MAX_STREET_WIDTH_M = 30.0
 
+# Overpass and Atlas context around a streamed tile, about 35 m.
+TILE_PAD_DEG = 0.00035
+
 # The Atlas height for these outlines is far below the surveyed tower.
 # OpenStreetMap has the footprint and no height or levels tag.
 SURVEYED_HEIGHT_M = {
@@ -117,12 +125,30 @@ def apply_surveyed_heights(buildings) -> int:
     return updated
 
 
-def city_from_overpass(payload: dict) -> o3.CityModel3D:
-    """Turn an Overpass JSON document into the District 1 city model."""
-    bbox = BoundingBox(*DISTRICT1_BBOX)
+def _bbox_tuple(bbox=None) -> tuple[float, float, float, float]:
+    """Normalize a box to (min lon, min lat, max lon, max lat)."""
+    if bbox is None:
+        return DISTRICT1_BBOX
+    if isinstance(bbox, BoundingBox):
+        return bbox.to_tuple()
+    return tuple(bbox)
+
+
+def _as_bbox(bbox=None) -> BoundingBox:
+    """BoundingBox for a tuple, an existing box, or the District 1 default."""
+    min_lon, min_lat, max_lon, max_lat = _bbox_tuple(bbox)
+    return BoundingBox(min_lon, min_lat, max_lon, max_lat)
+
+
+def city_from_overpass(payload: dict, bbox=None) -> o3.CityModel3D:
+    """Turn an Overpass JSON document into a city model for ``bbox``.
+
+    The model origin is the centre of ``bbox``. District 1 is the default so
+    the static build keeps its current frame.
+    """
     return o3.generate_3d_city(
         payload,
-        bbox=bbox,
+        bbox=_as_bbox(bbox),
         theme=THEME,
         name=CITY_NAME,
         default_levels=3,
@@ -260,18 +286,39 @@ def apply_building_parts(city: o3.CityModel3D, payload: dict) -> int:
     return len(parts)
 
 
-def district_overpass_query() -> str:
-    """Overpass query for the district, including pedestrian street areas."""
-    bbox = BoundingBox(*DISTRICT1_BBOX)
+def district_overpass_query(bbox=None) -> str:
+    """Overpass query for a box, including pedestrian street areas."""
+    box = _as_bbox(bbox)
     fetcher = OsmDataFetcher(endpoints=OVERPASS_ENDPOINTS)
-    query = fetcher.build_study_query(bbox).replace(
+    query = fetcher.build_study_query(box).replace(
         f"[timeout:{OVERPASS_SERVER_TIMEOUT_S}]",
         "[timeout:180]",
     )
-    highway = f'way["highway"]({bbox.overpass_bbox});'
-    pedestrian = f'relation["highway"="pedestrian"]({bbox.overpass_bbox});'
-    parts = f'way["building:part"]({bbox.overpass_bbox});'
+    highway = f'way["highway"]({box.overpass_bbox});'
+    pedestrian = f'relation["highway"="pedestrian"]({box.overpass_bbox});'
+    parts = f'way["building:part"]({box.overpass_bbox});'
     return query.replace(highway, f"{highway}\n          {pedestrian}\n          {parts}", 1)
+
+
+def tile_overpass_query(bbox=None) -> str:
+    """District query plus the land use the Map ground draws."""
+    box = _as_bbox(bbox)
+    query = district_overpass_query(box)
+    highway = f'way["highway"]({box.overpass_bbox});'
+    extra = "\n".join(
+        f'          {kind}["{key}"="{value}"]({box.overpass_bbox});'
+        for kind, key, value in (
+            ("way", "landuse", "residential"),
+            ("way", "natural", "grassland"),
+            ("way", "leisure", "garden"),
+            ("relation", "landuse", "residential"),
+            ("relation", "natural", "grassland"),
+            ("relation", "leisure", "garden"),
+        )
+    )
+    if highway not in query:
+        raise RuntimeError("tile query could not find the highway clause")
+    return query.replace(highway, f"{highway}\n{extra}", 1)
 
 
 def fetch_overpass() -> dict:
@@ -373,16 +420,17 @@ def _element_index(payload: dict):
     return nodes, ways
 
 
-def _clip_parts(parts):
-    """Clip (outer, holes) lon/lat rings to the district box."""
+def _clip_parts(parts, bbox=None):
+    """Clip (outer, holes) lon/lat rings to ``bbox`` (District 1 by default)."""
+    window = _bbox_tuple(bbox)
     clipped = []
     for outer, holes in parts:
-        outer_clip = _clip_polygon(outer, DISTRICT1_BBOX)
+        outer_clip = _clip_polygon(outer, window)
         if len(outer_clip) < 3:
             continue
         hole_clips = []
         for hole in holes:
-            hole_clip = _clip_polygon(hole, DISTRICT1_BBOX)
+            hole_clip = _clip_polygon(hole, window)
             if len(hole_clip) >= 3:
                 hole_clips.append(hole_clip)
         clipped.append((outer_clip, hole_clips))
@@ -408,18 +456,18 @@ def _closed_way_ring(element: dict, nodes: dict):
     return coords
 
 
-def saigon_river_rings(payload: dict):
-    """Return (outer, holes) lon/lat rings for the Saigon River, clipped to District 1."""
+def saigon_river_rings(payload: dict, bbox=None):
+    """Return (outer, holes) lon/lat rings for the Saigon River, clipped to ``bbox``."""
     nodes, ways = _element_index(payload)
     parts = []
     for element in payload.get("elements", []):
         if element.get("type") != "relation" or not _is_saigon_river(element.get("tags") or {}):
             continue
         parts.extend(_multipolygon_parts(element, ways, nodes))
-    return _clip_parts(parts)
+    return _clip_parts(parts, bbox)
 
 
-def osm_water_rings(payload: dict):
+def osm_water_rings(payload: dict, bbox=None):
     """Every OSM water polygon in the district: the river, canals, lakes, and ponds."""
     nodes, ways = _element_index(payload)
     parts = []
@@ -433,7 +481,7 @@ def osm_water_rings(payload: dict):
             ring = _closed_way_ring(element, nodes)
             if ring is not None:
                 parts.append((ring, []))
-    return _clip_parts(parts)
+    return _clip_parts(parts, bbox)
 
 
 def _read_glb(path: Path) -> tuple[dict, bytearray]:
@@ -479,7 +527,7 @@ def _append_view(binary: bytearray, payload: bytes, target: int, views: list) ->
     return len(views) - 1
 
 
-def pedestrian_area_rings(payload: dict):
+def pedestrian_area_rings(payload: dict, bbox=None):
     """Filled pedestrian streets, such as Nguyễn Huệ walking street.
 
     A carriageway is a centerline. The walking street is a polygon, so Atlas
@@ -497,7 +545,7 @@ def pedestrian_area_rings(payload: dict):
             ring = _closed_way_ring(element, nodes)
             if ring is not None:
                 parts.append((ring, []))
-    return _clip_parts(parts)
+    return _clip_parts(parts, bbox)
 
 
 def street_corridor_rings(city: o3.CityModel3D):
@@ -676,6 +724,13 @@ def _append_tree(positions, normals, indices, east, north, height, radius) -> No
         _add_triangle(positions, normals, indices, underside, ring[nxt], ring[index])
 
 
+def _tree_metrics(tree) -> tuple[float, float]:
+    """Height and canopy radius in metres. Missing OSM tags use a small tree."""
+    height = float(tree.height_m) if tree.height_m and tree.height_m > 0 else 6.0
+    radius = float(tree.canopy_radius_m) if tree.canopy_radius_m and tree.canopy_radius_m > 0 else 2.5
+    return height, radius
+
+
 def tree_surface(city: o3.CityModel3D):
     """One mesh for every OSM natural=tree node."""
     project = _local_projector(city)
@@ -683,8 +738,7 @@ def tree_surface(city: o3.CityModel3D):
     normals: list[tuple[float, float, float]] = []
     indices: list[int] = []
     for tree in city.trees:
-        height = float(tree.height_m) if tree.height_m and tree.height_m > 0 else 6.0
-        radius = float(tree.canopy_radius_m) if tree.canopy_radius_m and tree.canopy_radius_m > 0 else 2.5
+        height, radius = _tree_metrics(tree)
         east, north = project(tree.lon, tree.lat)
         _append_tree(positions, normals, indices, east, north, height, radius)
     return positions, normals, indices
@@ -756,29 +810,308 @@ def _append_surface(gltf, binary, positions, indices, name, color, metallic, rou
         gltf["buffers"] = [{"byteLength": 0}]
 
 
-def export_district_glb(city: o3.CityModel3D, rings, output_path: Path) -> None:
-    """Write building solids, water, trees, and street ribbons."""
+def export_district_glb(
+    city: o3.CityModel3D,
+    rings,
+    output_path: Path,
+    *,
+    include=("water", "trees", "streets"),
+) -> None:
+    """Write building solids plus the named extra surfaces.
+
+    The static district model uses the default. Live tiles do not call this;
+    the viewer extrudes footprints from the tile JSON.
+    """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     city.to_glb(str(output_path))
+    wanted = set(include)
     surfaces = []
-    river_positions, river_indices = _river_surface(city, rings)
-    if river_indices:
-        surfaces.append((river_positions, river_indices, "water", RIVER_COLOR, 0.05, 0.2, None))
-    tree_positions, tree_normals, tree_indices = tree_surface(city)
-    if tree_indices:
-        surfaces.append((tree_positions, tree_indices, "trees", TREE_COLOR, 0.0, 0.85, tree_normals))
-    street_positions, street_indices = street_surface(city)
-    if street_indices:
-        surfaces.append((street_positions, street_indices, "streets", STREET_COLOR, 0.0, 0.92, None))
+    if "water" in wanted:
+        river_positions, river_indices = _river_surface(city, rings)
+        if river_indices:
+            surfaces.append((river_positions, river_indices, "water", RIVER_COLOR, 0.05, 0.2, None))
+    if "trees" in wanted:
+        tree_positions, tree_normals, tree_indices = tree_surface(city)
+        if tree_indices:
+            surfaces.append((tree_positions, tree_indices, "trees", TREE_COLOR, 0.0, 0.85, tree_normals))
+    if "streets" in wanted:
+        street_positions, street_indices = street_surface(city)
+        if street_indices:
+            surfaces.append((street_positions, street_indices, "streets", STREET_COLOR, 0.0, 0.92, None))
     if not surfaces:
         return
 
     gltf, binary = _read_glb(output_path)
+    # A tile with no buildings is still a valid GLB: one empty node and no BIN
+    # chunk. Give it the lists the extra surfaces append into.
+    gltf.setdefault("nodes", [{"name": city.name}])
+    gltf.setdefault("bufferViews", [])
+    gltf.setdefault("accessors", [])
+    gltf.setdefault("materials", [])
+    gltf.setdefault("buffers", [{"byteLength": len(binary)}])
+    gltf.setdefault("meshes", [{"name": "buildings", "primitives": []}])
     for positions, indices, name, color, metallic, roughness, normals in surfaces:
         _append_surface(
             gltf, binary, positions, indices, name, color, metallic, roughness, normals
         )
     _write_glb(output_path, gltf, binary)
+
+
+def expand_bbox(bbox, pad: float = TILE_PAD_DEG) -> tuple[float, float, float, float]:
+    """Grow a lon/lat box by ``pad`` degrees on every side."""
+    min_lon, min_lat, max_lon, max_lat = _bbox_tuple(bbox)
+    return (min_lon - pad, min_lat - pad, max_lon + pad, max_lat + pad)
+
+
+def footprint_centroid(building):
+    """(lon, lat) centroid of a building footprint, or None when it is empty."""
+    polygon = _polygon_from_rings(building.footprint, building.holes or [])
+    if polygon is None or polygon.is_empty:
+        return None
+    point = polygon.centroid
+    return float(point.x), float(point.y)
+
+
+def in_half_open_bbox(lon: float, lat: float, bbox) -> bool:
+    """True when the point lies in [min, max) on both axes.
+
+    The shared edge of two tiles belongs to the tile on the east or north,
+    so a building is drawn once.
+    """
+    min_lon, min_lat, max_lon, max_lat = _bbox_tuple(bbox)
+    return min_lon <= lon < max_lon and min_lat <= lat < max_lat
+
+
+def keep_features_in_tile(city: o3.CityModel3D, tile_bbox) -> None:
+    """Drop buildings and trees whose centroids fall outside the tile."""
+    buildings = []
+    for building in city.buildings:
+        centroid = footprint_centroid(building)
+        if centroid is not None and in_half_open_bbox(centroid[0], centroid[1], tile_bbox):
+            buildings.append(building)
+    city.buildings = buildings
+    city.trees = [
+        tree
+        for tree in city.trees
+        if in_half_open_bbox(tree.lon, tree.lat, tile_bbox)
+    ]
+
+
+def _line_parts(geometry):
+    """LineStrings inside an intersection result. Points are ignored."""
+    if geometry is None or geometry.is_empty:
+        return
+    if isinstance(geometry, LineString):
+        yield geometry
+        return
+    if isinstance(geometry, (MultiLineString, GeometryCollection)):
+        for child in geometry.geoms:
+            yield from _line_parts(child)
+
+
+def clip_streets_to_tile(city: o3.CityModel3D, tile_bbox) -> None:
+    """Cut road centrelines at the tile edge so neighbouring tiles do not overlap."""
+    window = box(*_bbox_tuple(tile_bbox))
+    clipped = []
+    for road in city.roads:
+        if len(road.centerline) < 2:
+            continue
+        piece = LineString([(float(lon), float(lat)) for lon, lat in road.centerline]).intersection(
+            window
+        )
+        for line in _line_parts(piece):
+            coords = [(float(lon), float(lat)) for lon, lat in line.coords]
+            if len(coords) >= 2:
+                clipped.append(replace(road, centerline=coords))
+    city.roads = clipped
+
+
+def _basemap_kind(tags: dict) -> str | None:
+    """Map ground category, matching the viewer's basemap colours."""
+    if tags.get("landuse") == "residential":
+        return "residential"
+    if tags.get("landuse") in {"grass", "meadow"} or tags.get("natural") == "grassland":
+        return "grass"
+    if tags.get("leisure") in {"park", "garden"}:
+        return "parks"
+    return None
+
+
+def _round_ring(ring) -> list[list[float]]:
+    return [[round(float(lon), 6), round(float(lat), 6)] for lon, lat in ring]
+
+
+def basemap_areas(payload: dict, bbox) -> dict:
+    """Residential, grass, and park polygons clipped to ``bbox``."""
+    nodes, ways = _element_index(payload)
+    features = {"residential": [], "grass": [], "parks": []}
+    covered: set = set()
+    for element in payload.get("elements", []):
+        if element.get("type") != "relation":
+            continue
+        kind = _basemap_kind(element.get("tags") or {})
+        if kind is None:
+            continue
+        for member in element.get("members") or []:
+            if member.get("type") == "way" and member.get("ref") is not None:
+                covered.add(member.get("ref"))
+        rings = _clip_parts(_multipolygon_parts(element, ways, nodes), bbox)
+        for outer, holes in rings:
+            features[kind].append(
+                {"outer": _round_ring(outer), "holes": [_round_ring(hole) for hole in holes]}
+            )
+    for element in payload.get("elements", []):
+        if element.get("type") != "way" or element.get("id") in covered:
+            continue
+        kind = _basemap_kind(element.get("tags") or {})
+        if kind is None:
+            continue
+        ring = _closed_way_ring(element, nodes)
+        if ring is None:
+            continue
+        for outer, holes in _clip_parts([(ring, [])], bbox):
+            features[kind].append(
+                {"outer": _round_ring(outer), "holes": [_round_ring(hole) for hole in holes]}
+            )
+    return features
+
+
+def basemap_from_city(city: o3.CityModel3D, payload: dict, bbox) -> dict:
+    """Basemap features for one tile, including clipped street centrelines."""
+    features = basemap_areas(payload, bbox)
+    features["roads"] = []
+    for road in _drawn_streets(city):
+        features["roads"].append(
+            {
+                "width": round(float(road.width_m), 1),
+                "bridge": bool(road.is_bridge),
+                "points": _round_ring(road.centerline),
+            }
+        )
+    return features
+
+
+def assemble_tile_city(tile_bbox, payload: dict, records):
+    """Build one tile from an Overpass document and Atlas records.
+
+    Data is read from a padded box so parts, roads, and Atlas heights see
+    their neighbours. Buildings and trees are kept when their centroid is
+    inside the tile. Streets and water are clipped to the tile edge.
+    """
+    tile = _bbox_tuple(tile_bbox)
+    padded = expand_bbox(tile)
+    city = city_from_overpass(payload, bbox=tile)
+    fill_untagged_heights(city.buildings, records, padded)
+    apply_surveyed_heights(city.buildings)
+    apply_building_parts(city, payload)
+    blockers = pedestrian_area_rings(payload, padded) + street_corridor_rings(city)
+    occupied = [(building.footprint, building.holes) for building in city.buildings]
+    occupied.extend((water.polygon, []) for water in city.waterbodies)
+    occupied.extend(blockers)
+    city.buildings.extend(missing_buildings(records, occupied, padded))
+    keep_features_in_tile(city, tile)
+    clip_streets_to_tile(city, tile)
+    rings = osm_water_rings(payload, tile)
+    basemap = basemap_from_city(city, payload, tile)
+    return city, rings, basemap
+
+
+def building_features(city: o3.CityModel3D) -> list[dict]:
+    """Footprints the viewer extrudes. Heights are metres above the ground."""
+    features = []
+    for building in city.buildings:
+        outer = building.footprint or []
+        if len(outer) < 3:
+            continue
+        base = float(building.min_height_m or 0)
+        height = float(building.height_m or 0)
+        if height <= base:
+            height = base + 3.2
+        feature = {
+            "base": round(base, 2),
+            "height": round(height, 2),
+            "outer": _round_ring(outer),
+        }
+        holes = [_round_ring(hole) for hole in (building.holes or []) if len(hole) >= 3]
+        if holes:
+            feature["holes"] = holes
+        features.append(feature)
+    return features
+
+
+def tree_features(city: o3.CityModel3D) -> list[dict]:
+    """Tree points the viewer extrudes. Coordinates are WGS84, sizes are metres."""
+    features = []
+    for tree in city.trees:
+        height, radius = _tree_metrics(tree)
+        features.append(
+            {
+                "lon": round(float(tree.lon), 6),
+                "lat": round(float(tree.lat), 6),
+                "height": round(height, 2),
+                "radius": round(radius, 2),
+            }
+        )
+    return features
+
+
+def water_features(rings) -> list[dict]:
+    """Water polygons the viewer triangulates, clipped to the tile."""
+    return [
+        {"outer": _round_ring(outer), "holes": [_round_ring(hole) for hole in holes]}
+        for outer, holes in rings
+    ]
+
+
+def tile_metadata(city: o3.CityModel3D, basemap: dict, tile_bbox, rings) -> dict:
+    """JSON document for one streamed tile. The viewer extrudes the buildings."""
+    return {
+        "bbox": list(_bbox_tuple(tile_bbox)),
+        "building_count": city.building_count,
+        "buildings": building_features(city),
+        "street_count": len(_drawn_streets(city)),
+        "tree_count": city.tree_count,
+        "trees": tree_features(city),
+        "water": water_features(rings),
+        "basemap": basemap,
+    }
+
+
+def build_tile_document(tile_bbox, payload, records=None) -> dict:
+    """Turn an Overpass document into the JSON for one tile.
+
+    ``records`` are optional Atlas rows. The live server passes none, so a tile
+    does not wait on the Global Building Atlas.
+    """
+    tile = _bbox_tuple(tile_bbox)
+    city, rings, basemap = assemble_tile_city(tile, payload, records or [])
+    return tile_metadata(city, basemap, tile, rings)
+
+
+def build_tile_documents(tile_bboxes, payload=None) -> list[dict]:
+    """Build every tile from one Overpass download.
+
+    The download covers the union of the tiles plus the usual neighbour pad.
+    Pass ``payload`` to skip the network.
+    """
+    boxes = [_bbox_tuple(bbox) for bbox in tile_bboxes]
+    if not boxes:
+        return []
+    if payload is None:
+        union = (
+            min(box[0] for box in boxes),
+            min(box[1] for box in boxes),
+            max(box[2] for box in boxes),
+            max(box[3] for box in boxes),
+        )
+        print(f"Querying Overpass for {len(boxes)} tiles {union}…", flush=True)
+        payload = query_overpass(
+            tile_overpass_query(expand_bbox(union)),
+            timeout=220,
+            endpoints=OVERPASS_ENDPOINTS,
+            use_cache=False,
+        )
+    return [build_tile_document(box, payload) for box in boxes]
 
 
 def write_outputs(city: o3.CityModel3D, rings) -> None:
