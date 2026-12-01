@@ -12,6 +12,7 @@ from scripts.build_district1 import (
     build_tile_document,
     build_tile_documents,
     city_from_overpass,
+    OVERPASS_ENDPOINTS,
     district_overpass_query,
     export_district_glb,
     footprint_centroid,
@@ -309,6 +310,11 @@ def test_osm_trees_are_green_and_stand_above_the_ground(tmp_path):
     assert min_y < 0.5
     assert max_y > 5
     assert city.tree_count == 1
+
+
+def test_overpass_tries_the_asia_extract_before_the_france_fallback():
+    assert OVERPASS_ENDPOINTS[0] == "https://ovp.dresel.systems/api-as/interpreter"
+    assert OVERPASS_ENDPOINTS[1] == "https://overpass.openstreetmap.fr/api/interpreter"
 
 
 def test_overpass_query_includes_pedestrian_street_areas():

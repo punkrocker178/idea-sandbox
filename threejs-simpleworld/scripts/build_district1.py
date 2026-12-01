@@ -51,11 +51,14 @@ DISTRICT1_BBOX = (106.6816889, 10.7535190, 106.7151954, 10.7969493)
 CITY_NAME = "Ho Chi Minh City — District 1"
 THEME = "Editorial Paper"
 
-# Mirrors that responded here. The package defaults (overpass-api.de, kumi,
-# private.coffee) timed out or failed TLS from this environment.
+# Asia extract first. Vietnam is in the Geofabrik Asia database, so a tile
+# query searches that continent instead of the whole planet. The public Asia
+# server is https://ovp.dresel.systems/api-as/interpreter (no API key). Its
+# host is in Germany: there is no public Overpass server in Singapore, and
+# the Japan community server shut down in 2026. France answers if Asia does not.
 OVERPASS_ENDPOINTS = (
+    "https://ovp.dresel.systems/api-as/interpreter",
     "https://overpass.openstreetmap.fr/api/interpreter",
-    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 )
 
 MODEL_PATH = ROOT / "public" / "models" / "district1.glb"
