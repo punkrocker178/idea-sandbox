@@ -1,7 +1,9 @@
-"""Serve camera-driven 3D tiles built by scripts/build_district1.py.
+"""Serve camera-driven map tiles built by scripts/build_district1.py.
 
-The viewer proxies ``/api`` to this process. A tile is built once, then read
-from ``.cache/tiles``. Two Overpass downloads may run at a time.
+The viewer proxies ``/api`` to this process. One Overpass download fills the
+3 by 3 neighbourhood and is cached under ``.cache/tiles/v4``. The JSON carries
+building footprints, streets, water, and trees. The viewer extrudes them.
+The Global Building Atlas is not queried here.
 """
 
 from __future__ import annotations
@@ -20,17 +22,18 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.build_district1 import build_tile_bundle
+from scripts.build_district1 import build_tile_documents
 
 HOST = "127.0.0.1"
 PORT = 8765
 TILE_ZOOM_MIN = 14
 TILE_ZOOM_MAX = 16
-CACHE_DIR = ROOT / ".cache" / "tiles"
-TILE_PATH = re.compile(r"^/api/tiles/(\d+)/(\d+)/(\d+)\.(glb|json)$")
+CACHE_DIR = ROOT / ".cache" / "tiles" / "v4"
+TILE_PATH = re.compile(r"^/api/tiles/(\d+)/(\d+)/(\d+)\.json$")
+NEIGHBORHOOD_RADIUS = 1
 
 _TILE_LOCKS_GUARD = threading.Lock()
-_TILE_LOCKS: dict[tuple[int, int, int], threading.Lock] = {}
+_TILE_FLIGHTS: dict[tuple[int, int, int], threading.Event] = {}
 _OVERPASS_SLOTS = threading.BoundedSemaphore(2)
 
 
@@ -61,15 +64,6 @@ def tile_zoom_allowed(z: int) -> bool:
     return TILE_ZOOM_MIN <= z <= TILE_ZOOM_MAX
 
 
-def _tile_lock(key: tuple[int, int, int]) -> threading.Lock:
-    with _TILE_LOCKS_GUARD:
-        lock = _TILE_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _TILE_LOCKS[key] = lock
-        return lock
-
-
 def _atomic_write(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
@@ -77,34 +71,96 @@ def _atomic_write(path: Path, payload: bytes) -> None:
     os.replace(temporary, path)
 
 
-def cached_tile_paths(z: int, x: int, y: int) -> tuple[Path, Path]:
-    """GLB and JSON paths for one tile."""
-    directory = CACHE_DIR / str(z) / str(x)
-    return directory / f"{y}.glb", directory / f"{y}.json"
+def cached_tile_path(z: int, x: int, y: int) -> Path:
+    """JSON path for one tile."""
+    return CACHE_DIR / str(z) / str(x) / f"{y}.json"
 
 
-def ensure_tile(z: int, x: int, y: int) -> tuple[Path, Path]:
-    """Build a tile when it is not already on disk. Concurrent callers share one build."""
-    glb_path, json_path = cached_tile_paths(z, x, y)
-    if glb_path.exists() and json_path.exists():
-        return glb_path, json_path
-    with _tile_lock((z, x, y)):
-        if glb_path.exists() and json_path.exists():
-            return glb_path, json_path
-        print(f"Building tile {z}/{x}/{y}…", flush=True)
-        with _OVERPASS_SLOTS:
-            glb, meta = build_tile_bundle(tile_to_bbox(z, x, y))
-        _atomic_write(glb_path, glb)
-        _atomic_write(json_path, (json.dumps(meta) + "\n").encode("utf-8"))
+def neighborhood_tiles(z: int, x: int, y: int, radius: int = NEIGHBORHOOD_RADIUS) -> list[tuple[int, int, int]]:
+    """Slippy tiles within ``radius`` of ``(x, y)``, centre first."""
+    n = 2**z
+    tiles = []
+    for dy in range(-radius, radius + 1):
+        row = y + dy
+        if row < 0 or row >= n:
+            continue
+        for dx in range(-radius, radius + 1):
+            column = (x + dx) % n
+            tiles.append((z, column, row, max(abs(dx), abs(dy))))
+    tiles.sort(key=lambda item: (item[3], item[2], item[1]))
+    return [(tz, tx, ty) for tz, tx, ty, _rank in tiles]
+
+
+def _claim_missing(z: int, x: int, y: int):
+    """Reserve every uncached neighbour under one completion event.
+
+    A caller that arrives while a neighbour is already reserved waits on that
+    event instead of starting a second Overpass query.
+    """
+    key = (z, x, y)
+    with _TILE_LOCKS_GUARD:
+        existing = _TILE_FLIGHTS.get(key)
+        if existing is not None:
+            return False, existing, []
+        event = threading.Event()
+        claimed = []
+        for tile in neighborhood_tiles(z, x, y):
+            if cached_tile_path(*tile).exists() or tile in _TILE_FLIGHTS:
+                continue
+            _TILE_FLIGHTS[tile] = event
+            claimed.append(tile)
+        if key not in _TILE_FLIGHTS:
+            _TILE_FLIGHTS[key] = event
+            claimed.append(key)
+        return True, event, claimed
+
+
+def _release_claim(claimed, event: threading.Event) -> None:
+    with _TILE_LOCKS_GUARD:
+        for tile in claimed:
+            if _TILE_FLIGHTS.get(tile) is event:
+                _TILE_FLIGHTS.pop(tile, None)
+    event.set()
+
+
+def _build_claimed(claimed: list[tuple[int, int, int]]) -> None:
+    """Download Overpass once and write a JSON document for each claimed tile."""
+    if not claimed:
+        return
+    documents = build_tile_documents([tile_to_bbox(*tile) for tile in claimed])
+    for tile, document in zip(claimed, documents):
+        body = (json.dumps(document) + "\n").encode("utf-8")
+        _atomic_write(cached_tile_path(*tile), body)
         print(
-            f"Cached tile {z}/{x}/{y}: {meta['building_count']} buildings, {len(glb)} bytes",
+            f"Cached tile {tile[0]}/{tile[1]}/{tile[2]}: "
+            f"{document['building_count']} buildings, {len(body)} bytes",
             flush=True,
         )
-    return glb_path, json_path
+
+
+def ensure_tile(z: int, x: int, y: int) -> Path:
+    """Return the tile JSON, building the neighbourhood on a cache miss."""
+    path = cached_tile_path(z, x, y)
+    if path.exists():
+        return path
+    owner, event, claimed = _claim_missing(z, x, y)
+    if not owner:
+        event.wait(timeout=300)
+        if not path.exists():
+            raise RuntimeError(f"tile {z}/{x}/{y} was not cached")
+        return path
+    try:
+        with _OVERPASS_SLOTS:
+            _build_claimed(claimed)
+    finally:
+        _release_claim(claimed, event)
+    if not path.exists():
+        raise RuntimeError(f"tile {z}/{x}/{y} was not cached")
+    return path
 
 
 class TileHandler(BaseHTTPRequestHandler):
-    """GET /api/health and GET /api/tiles/{z}/{x}/{y}.glb|.json."""
+    """GET /api/health and GET /api/tiles/{z}/{x}/{y}.json."""
 
     protocol_version = "HTTP/1.1"
 
@@ -134,7 +190,6 @@ class TileHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not found"})
             return
         z, x, y = (int(match.group(index)) for index in range(1, 4))
-        kind = match.group(4)
         if not tile_zoom_allowed(z):
             self._send_json(400, {"error": f"zoom must be {TILE_ZOOM_MIN}..{TILE_ZOOM_MAX}"})
             return
@@ -144,12 +199,9 @@ class TileHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
             return
         try:
-            glb_path, json_path = ensure_tile(z, x, y)
+            json_path = ensure_tile(z, x, y)
         except Exception as exc:
             self._send_json(500, {"error": str(exc)})
-            return
-        if kind == "glb":
-            self._send(200, glb_path.read_bytes(), "model/gltf-binary")
             return
         self._send(200, json_path.read_bytes(), "application/json")
 

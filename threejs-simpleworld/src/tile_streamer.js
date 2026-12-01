@@ -1,7 +1,6 @@
 import * as THREE from "three";
-import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
-import { ROAD_COLOR, applyStreetColor, createBasemapCanvas } from "./basemap.js";
+import { ROAD_COLOR, createBasemapCanvas } from "./basemap.js";
 import { metersPerDegree, stitchSatellite } from "./imagery.js";
 
 /** District 1 box. The live and static views share its centre as the world origin. */
@@ -10,6 +9,18 @@ export const SESSION_BBOX = [106.6816889, 10.753519, 106.7151954, 10.7969493];
 export const STREAM_ZOOM = 15;
 export const LOAD_RADIUS = 1;
 export const KEEP_RADIUS = 2;
+/** Wait this long after the last real camera move before requesting tiles. */
+export const STREAM_SETTLE_MS = 400;
+/** Motion smaller than this, in metres, counts as stopped. */
+export const STREAM_MOVE_METRES = 1;
+const WATER_COLOR = "#2a6cb3";
+const TREE_COLOR = "#3c8f4a";
+const BUILDING_COLOR = "#d7cfc3";
+const WATER_Y = 0.35;
+const TREE_Y = 0.25;
+const STREET_Y = 0.12;
+const BRIDGE_Y = 0.55;
+const MAX_STREET_WIDTH = 30;
 const MAX_FETCHES = 3;
 
 export function originFromBbox(bbox) {
@@ -104,16 +115,6 @@ export function planTileSet(center, residentKeys, { loadRadius = LOAD_RADIUS, ke
   return { load, drop, keepKeys };
 }
 
-function recolorStreets(root) {
-  const materials = [];
-  root.traverse((child) => {
-    if (!child.isMesh || !child.material) return;
-    const list = Array.isArray(child.material) ? child.material : [child.material];
-    materials.push(...list);
-  });
-  applyStreetColor(materials, ROAD_COLOR);
-}
-
 function textureFromCanvas(canvas) {
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
@@ -150,11 +151,310 @@ function localGround(bounds) {
 }
 
 function disposeTileObject(group) {
+  const materials = new Set();
   group.traverse((child) => {
     child.geometry?.dispose();
     const list = Array.isArray(child.material) ? child.material : [child.material];
-    for (const material of list) material?.dispose();
+    for (const material of list) {
+      if (material) materials.add(material);
+    }
   });
+  for (const material of materials) material.dispose();
+}
+
+/** Metres from the tile centre. +X east, +Z south, matching the building GLB. */
+export function lonLatToTileLocal(lon, lat, bounds) {
+  const center = tileCenter(bounds);
+  const { mLon, mLat } = metersPerDegree(center.lat);
+  return {
+    x: (lon - center.lon) * mLon,
+    z: -((lat - center.lat) * mLat),
+    east: (lon - center.lon) * mLon,
+    north: (lat - center.lat) * mLat,
+  };
+}
+
+function openRing(ring) {
+  if (!Array.isArray(ring) || ring.length < 3) return null;
+  const last = ring.length - 1;
+  const closed = ring[0][0] === ring[last][0] && ring[0][1] === ring[last][1];
+  const body = closed ? ring.slice(0, -1) : ring.slice();
+  return body.length >= 3 ? body : null;
+}
+
+function ringVectors(ring, bounds) {
+  const open = openRing(ring);
+  if (!open) return null;
+  return open.map(([lon, lat]) => {
+    const { east, north } = lonLatToTileLocal(lon, lat, bounds);
+    return new THREE.Vector2(east, north);
+  });
+}
+
+function pushBuildingVertex(positions, east, y, north) {
+  positions.push(east, y, -north);
+}
+
+/** One LOD1 mesh for every footprint. `height` is the roof, `base` the floor. */
+export function createBuildingMesh(buildings, bounds) {
+  const positions = [];
+  const indices = [];
+  for (const building of buildings || []) {
+    const outer = ringVectors(building?.outer, bounds);
+    if (!outer || outer.length < 3) continue;
+    const holes = [];
+    for (const hole of building.holes || []) {
+      const ring = ringVectors(hole, bounds);
+      if (ring && ring.length >= 3) holes.push(ring);
+    }
+    let faces;
+    try {
+      faces = THREE.ShapeUtils.triangulateShape(outer, holes);
+    } catch {
+      continue;
+    }
+    if (!faces?.length) continue;
+    const base = Number.isFinite(building.base) ? building.base : 0;
+    const height = Number(building.height);
+    const top = Number.isFinite(height) && height > base ? height : base + 3;
+    const rings = [outer, ...holes];
+    const ringStarts = [];
+    const floorIndex = positions.length / 3;
+    for (const ring of rings) {
+      ringStarts.push(positions.length / 3);
+      for (const point of ring) pushBuildingVertex(positions, point.x, base, point.y);
+    }
+    const topShift = positions.length / 3 - floorIndex;
+    for (const ring of rings) {
+      for (const point of ring) pushBuildingVertex(positions, point.x, top, point.y);
+    }
+    for (const [a, b, c] of faces) {
+      indices.push(floorIndex + a + topShift, floorIndex + b + topShift, floorIndex + c + topShift);
+      indices.push(floorIndex + a, floorIndex + c, floorIndex + b);
+    }
+    rings.forEach((ring, ringIndex) => {
+      const start = ringStarts[ringIndex];
+      for (let index = 0; index < ring.length; index += 1) {
+        const next = (index + 1) % ring.length;
+        const a = start + index;
+        const b = start + next;
+        indices.push(a, b, b + topShift, a, b + topShift, a + topShift);
+      }
+    });
+  }
+
+  const group = new THREE.Group();
+  group.name = "buildings";
+  if (!indices.length) return group;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  const mesh = new THREE.Mesh(
+    geometry,
+    new THREE.MeshLambertMaterial({
+      name: "buildings",
+      color: BUILDING_COLOR,
+      flatShading: true,
+      side: THREE.DoubleSide,
+    }),
+  );
+  mesh.name = "buildings";
+  group.add(mesh);
+  return group;
+}
+
+function traceRing(path, ring, bounds) {
+  ring.forEach(([lon, lat], index) => {
+    const { east, north } = lonLatToTileLocal(lon, lat, bounds);
+    if (index === 0) path.moveTo(east, north);
+    else path.lineTo(east, north);
+  });
+}
+
+/** Flat water polygons in tile-local space, sitting just above the ground. */
+export function createWaterMesh(rings, bounds) {
+  const group = new THREE.Group();
+  group.name = "water";
+  const material = new THREE.MeshLambertMaterial({
+    color: WATER_COLOR,
+    flatShading: true,
+    side: THREE.DoubleSide,
+  });
+  for (const feature of rings || []) {
+    const outer = openRing(feature?.outer);
+    if (!outer) continue;
+    const shape = new THREE.Shape();
+    traceRing(shape, outer, bounds);
+    for (const hole of feature.holes || []) {
+      const points = openRing(hole);
+      if (!points) continue;
+      const path = new THREE.Path();
+      traceRing(path, points, bounds);
+      shape.holes.push(path);
+    }
+    const geometry = new THREE.ShapeGeometry(shape);
+    geometry.rotateX(-Math.PI / 2);
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.name = "water";
+    mesh.position.y = WATER_Y;
+    group.add(mesh);
+  }
+  if (!group.children.length) material.dispose();
+  return group;
+}
+
+function cleanCenterline(points) {
+  const cleaned = [];
+  for (const point of points) {
+    const last = cleaned[cleaned.length - 1];
+    if (!last || Math.hypot(point[0] - last[0], point[1] - last[1]) > 0.05) cleaned.push(point);
+  }
+  let closed = false;
+  if (
+    cleaned.length >= 3 &&
+    Math.hypot(cleaned[0][0] - cleaned[cleaned.length - 1][0], cleaned[0][1] - cleaned[cleaned.length - 1][1]) <= 0.05
+  ) {
+    cleaned.pop();
+    closed = true;
+  }
+  return { points: cleaned, closed };
+}
+
+function leftNormal(start, end) {
+  const dx = end[0] - start[0];
+  const dy = end[1] - start[1];
+  const length = Math.hypot(dx, dy) || 1;
+  return [-dy / length, dx / length];
+}
+
+function leftOffsets(points, closed) {
+  const count = points.length;
+  const at = (index) => points[((index % count) + count) % count];
+  const offsets = [];
+  for (let index = 0; index < count; index += 1) {
+    if (!closed && index === 0) {
+      offsets.push(leftNormal(points[0], points[1]));
+      continue;
+    }
+    if (!closed && index === count - 1) {
+      offsets.push(leftNormal(points[count - 2], points[count - 1]));
+      continue;
+    }
+    const incoming = leftNormal(closed ? at(index - 1) : points[index - 1], points[index]);
+    const outgoing = leftNormal(points[index], closed ? at(index + 1) : points[index + 1]);
+    const mx = incoming[0] + outgoing[0];
+    const my = incoming[1] + outgoing[1];
+    const length = Math.hypot(mx, my);
+    if (length < 1e-6) {
+      offsets.push(incoming);
+      continue;
+    }
+    const unit = [mx / length, my / length];
+    const dot = incoming[0] * unit[0] + incoming[1] * unit[1];
+    offsets.push(dot < 0.5 ? incoming : [unit[0] / dot, unit[1] / dot]);
+  }
+  return offsets;
+}
+
+/** Dark gray street ribbons in tile-local space. Bridges sit above the water. */
+export function createStreetMesh(roads, bounds) {
+  const positions = [];
+  const indices = [];
+  for (const road of roads || []) {
+    const projected = [];
+    for (const pair of road?.points || []) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      if (!Number.isFinite(pair[0]) || !Number.isFinite(pair[1])) continue;
+      const local = lonLatToTileLocal(pair[0], pair[1], bounds);
+      projected.push([local.east, local.north]);
+    }
+    const { points, closed } = cleanCenterline(projected);
+    if (points.length < 2) continue;
+    const width = Math.min(MAX_STREET_WIDTH, Math.max(Number(road.width) || 0.5, 0.5));
+    const half = width / 2;
+    const elevation = road.bridge ? BRIDGE_Y : STREET_Y;
+    const base = positions.length / 3;
+    const offsets = leftOffsets(points, closed);
+    points.forEach(([east, north], index) => {
+      const [nx, ny] = offsets[index];
+      positions.push(east + nx * half, elevation, -(north + ny * half));
+      positions.push(east - nx * half, elevation, -(north - ny * half));
+    });
+    const segmentCount = closed ? points.length : points.length - 1;
+    for (let index = 0; index < segmentCount; index += 1) {
+      const next = (index + 1) % points.length;
+      const leftIndex = base + index * 2;
+      const rightIndex = leftIndex + 1;
+      const nextLeft = base + next * 2;
+      const nextRight = nextLeft + 1;
+      indices.push(leftIndex, rightIndex, nextLeft, rightIndex, nextRight, nextLeft);
+    }
+  }
+
+  const group = new THREE.Group();
+  group.name = "streets";
+  if (!indices.length) return group;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  const mesh = new THREE.Mesh(
+    geometry,
+    new THREE.MeshLambertMaterial({
+      name: "streets",
+      color: ROAD_COLOR,
+      flatShading: true,
+      side: THREE.DoubleSide,
+    }),
+  );
+  mesh.name = "streets";
+  group.add(mesh);
+  return group;
+}
+
+/** Instanced trunks and crowns for OSM tree points. */
+export function createTreeMesh(trees, bounds) {
+  const group = new THREE.Group();
+  group.name = "trees";
+  const list = (trees || []).filter((tree) => Number.isFinite(tree?.lon) && Number.isFinite(tree?.lat));
+  if (!list.length) return group;
+
+  const trunks = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(0.5, 0.5, 1, 4),
+    new THREE.MeshLambertMaterial({ color: "#5c4632", flatShading: true }),
+    list.length,
+  );
+  const crowns = new THREE.InstancedMesh(
+    new THREE.ConeGeometry(1, 1, 6),
+    new THREE.MeshLambertMaterial({ color: TREE_COLOR, flatShading: true }),
+    list.length,
+  );
+  trunks.name = "tree-trunks";
+  crowns.name = "tree-crowns";
+  trunks.frustumCulled = false;
+  crowns.frustumCulled = false;
+
+  const dummy = new THREE.Object3D();
+  list.forEach((tree, index) => {
+    const local = lonLatToTileLocal(tree.lon, tree.lat, bounds);
+    const height = tree.height > 0 ? tree.height : 6;
+    const radius = tree.radius > 0 ? tree.radius : 2.5;
+    const trunkH = Math.min(2.2, height * 0.38);
+    dummy.position.set(local.x, TREE_Y + trunkH / 2, local.z);
+    dummy.scale.set(0.32, trunkH, 0.32);
+    dummy.rotation.set(0, 0, 0);
+    dummy.updateMatrix();
+    trunks.setMatrixAt(index, dummy.matrix);
+
+    const crownH = height * 0.62;
+    dummy.position.set(local.x, TREE_Y + height * 0.38 + crownH / 2, local.z);
+    dummy.scale.set(radius, crownH, radius);
+    dummy.updateMatrix();
+    crowns.setMatrixAt(index, dummy.matrix);
+  });
+  trunks.instanceMatrix.needsUpdate = true;
+  crowns.instanceMatrix.needsUpdate = true;
+  group.add(trunks, crowns);
+  return group;
 }
 
 export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
@@ -164,7 +464,6 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
   root.visible = false;
   scene.add(root);
 
-  const loader = new GLTFLoader();
   const tiles = new Map();
   const inflight = new Map();
   const queued = new Set();
@@ -173,6 +472,9 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
   let active = false;
   let groundMode = "satellite";
   let fetching = 0;
+  let anchor = null;
+  let stillSince = 0;
+  let awaitingRest = false;
 
   function applyGround(tile) {
     const texture = groundMode === "map" ? tile.mapTexture : tile.satelliteTexture;
@@ -245,30 +547,18 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
     }
   }
 
-  function parseGltf(buffer) {
-    return new Promise((resolve, reject) => {
-      loader.parse(buffer, "", resolve, reject);
-    });
-  }
-
   async function start(tile) {
     const key = tileKey(tile);
     const controller = new AbortController();
     inflight.set(key, controller);
     fetching += 1;
     try {
-      const [modelResponse, metaResponse] = await Promise.all([
-        fetch(`/api/tiles/${key}.glb`, { signal: controller.signal }),
-        fetch(`/api/tiles/${key}.json`, { signal: controller.signal }),
-      ]);
-      if (!modelResponse.ok || !metaResponse.ok) {
-        throw new Error(`Tile ${key} failed (${modelResponse.status})`);
+      const metaResponse = await fetch(`/api/tiles/${key}.json`, { signal: controller.signal });
+      if (!metaResponse.ok) {
+        throw new Error(`Tile ${key} failed (${metaResponse.status})`);
       }
-      const [buffer, meta] = await Promise.all([modelResponse.arrayBuffer(), metaResponse.json()]);
+      const meta = await metaResponse.json();
       if (controller.signal.aborted || !wanted.has(key)) return;
-      const gltf = await parseGltf(buffer);
-      if (controller.signal.aborted || !wanted.has(key)) return;
-      recolorStreets(gltf.scene);
       const bounds = tileToBbox(tile.z, tile.x, tile.y);
       const center = tileCenter(bounds);
       const world = lonLatToWorld(center.lon, center.lat, origin);
@@ -277,7 +567,11 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
       group.position.set(world.x, 0, world.z);
       const ground = localGround(bounds);
       ground.name = "ground";
-      group.add(ground, gltf.scene);
+      const buildings = createBuildingMesh(meta.buildings, bounds);
+      const water = createWaterMesh(meta.water, bounds);
+      const trees = createTreeMesh(meta.trees, bounds);
+      const streets = createStreetMesh(meta.basemap?.roads, bounds);
+      group.add(ground, buildings, water, streets, trees);
       const record = {
         group,
         ground,
@@ -317,13 +611,29 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
     setActive(value) {
       active = Boolean(value);
       root.visible = active;
+      if (!active) {
+        anchor = null;
+        awaitingRest = false;
+      }
     },
     setGroundMode(mode) {
       groundMode = mode === "map" ? "map" : "satellite";
       for (const tile of tiles.values()) applyGround(tile);
     },
-    update(focus) {
+    update(focus, now = performance.now()) {
       if (!active || !focus) return;
+      const moved =
+        !anchor || Math.hypot(focus.x - anchor.x, focus.z - anchor.z) > STREAM_MOVE_METRES;
+      if (moved) {
+        const hadAnchor = anchor != null;
+        anchor = { x: focus.x, z: focus.z };
+        stillSince = now;
+        if (hadAnchor && !awaitingRest) onStatus?.("Camera moving. Tiles load when it stops.");
+        awaitingRest = true;
+        return;
+      }
+      if (!awaitingRest || now - stillSince < STREAM_SETTLE_MS) return;
+      awaitingRest = false;
       const { longitude, latitude } = worldToLonLat(focus.x, focus.z, origin);
       const center = lonLatToTile(longitude, latitude, STREAM_ZOOM);
       const resident = new Set([...tiles.keys(), ...inflight.keys(), ...queued]);

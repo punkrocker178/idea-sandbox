@@ -9,7 +9,7 @@ import { SESSION_BBOX, createTileStreamer } from "./tile_streamer.js";
 const READY_STATUS =
   "Dark gray streets, blue water, and green trees follow OpenStreetMap. Switch to Map for residential blocks, grass, parks, and sidewalks. Houses it does not map come from the Global Building Atlas.";
 const LIVE_READY =
-  "Live Stream draws the tiles around the camera. Streets, water, and trees follow OpenStreetMap. Houses it does not map come from the Global Building Atlas.";
+  "Live Stream loads OpenStreetMap tiles after the camera stops. Buildings, streets, water, and trees are drawn in the view.";
 const IDLE_HINT = "Use Fly or press F. Mark reads latitude and longitude from the district map.";
 const MARK_HINT = "Click the city. The pin uses the map latitude and longitude.";
 const FLY_HINT = "Fly: WASD move, mouse looks, Q/E or Space/Ctrl height, Shift faster. Esc returns to orbit.";
@@ -52,11 +52,13 @@ scene.add(staticGroup);
 const camera = new THREE.PerspectiveCamera(42, 1, 0.5, 40000);
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = false;
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 app.appendChild(renderer.domElement);
 
 scene.add(new THREE.HemisphereLight("#fff8ee", "#c9b9a6", 1.15));
 const sun = new THREE.DirectionalLight("#fff4e0", 1.35);
+sun.castShadow = false;
 sun.position.set(1200, 1800, 600);
 scene.add(sun);
 
