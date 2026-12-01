@@ -52,11 +52,13 @@ scene.add(staticGroup);
 const camera = new THREE.PerspectiveCamera(42, 1, 0.5, 40000);
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = false;
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 app.appendChild(renderer.domElement);
 
 scene.add(new THREE.HemisphereLight("#fff8ee", "#c9b9a6", 1.15));
 const sun = new THREE.DirectionalLight("#fff4e0", 1.35);
+sun.castShadow = false;
 sun.position.set(1200, 1800, 600);
 scene.add(sun);
 

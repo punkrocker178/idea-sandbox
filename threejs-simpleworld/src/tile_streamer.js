@@ -249,14 +249,11 @@ export function createBuildingMesh(buildings, bounds) {
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
   geometry.setIndex(indices);
-  geometry.computeVertexNormals();
   const mesh = new THREE.Mesh(
     geometry,
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshBasicMaterial({
       name: "buildings",
       color: BUILDING_COLOR,
-      roughness: 0.85,
-      metalness: 0,
       side: THREE.DoubleSide,
     }),
   );
@@ -277,10 +274,8 @@ function traceRing(path, ring, bounds) {
 export function createWaterMesh(rings, bounds) {
   const group = new THREE.Group();
   group.name = "water";
-  const material = new THREE.MeshStandardMaterial({
+  const material = new THREE.MeshBasicMaterial({
     color: WATER_COLOR,
-    roughness: 0.2,
-    metalness: 0.05,
     side: THREE.DoubleSide,
   });
   for (const feature of rings || []) {
@@ -400,14 +395,11 @@ export function createStreetMesh(roads, bounds) {
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
   geometry.setIndex(indices);
-  geometry.computeVertexNormals();
   const mesh = new THREE.Mesh(
     geometry,
-    new THREE.MeshStandardMaterial({
+    new THREE.MeshBasicMaterial({
       name: "streets",
       color: ROAD_COLOR,
-      roughness: 0.92,
-      metalness: 0,
       side: THREE.DoubleSide,
     }),
   );
@@ -425,12 +417,12 @@ export function createTreeMesh(trees, bounds) {
 
   const trunks = new THREE.InstancedMesh(
     new THREE.CylinderGeometry(0.5, 0.5, 1, 4),
-    new THREE.MeshStandardMaterial({ color: "#5c4632", roughness: 0.9 }),
+    new THREE.MeshBasicMaterial({ color: "#5c4632" }),
     list.length,
   );
   const crowns = new THREE.InstancedMesh(
     new THREE.ConeGeometry(1, 1, 6),
-    new THREE.MeshStandardMaterial({ color: TREE_COLOR, roughness: 0.85 }),
+    new THREE.MeshBasicMaterial({ color: TREE_COLOR }),
     list.length,
   );
   trunks.name = "tree-trunks";
