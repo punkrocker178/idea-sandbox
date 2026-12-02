@@ -321,6 +321,59 @@ def tile_overpass_query(bbox=None) -> str:
     return query.replace(highway, f"{highway}\n{extra}", 1)
 
 
+# Streets, land cover, and water. Buildings and trees stay on the detail query
+# so this download can return before the footprints do.
+MAP_SELECTORS = (
+    'way["highway"]',
+    'relation["highway"="pedestrian"]',
+    'way["leisure"="park"]',
+    'way["landuse"~"grass|forest|meadow|village_green"]',
+    'relation["leisure"="park"]',
+    'relation["landuse"~"grass|forest|meadow|village_green"]',
+    'way["natural"="water"]',
+    'way["waterway"]',
+    'relation["natural"="water"]',
+    'relation["waterway"]',
+    'way["landuse"="residential"]',
+    'way["natural"="grassland"]',
+    'way["leisure"="garden"]',
+    'relation["landuse"="residential"]',
+    'relation["natural"="grassland"]',
+    'relation["leisure"="garden"]',
+)
+DETAIL_SELECTORS = (
+    'way["building"]',
+    'relation["building"]',
+    'way["building:part"]',
+    'node["natural"="tree"]',
+)
+
+
+def _overpass_query(bbox, selectors: tuple[str, ...], timeout: int) -> str:
+    """Overpass QL that downloads ``selectors`` inside ``bbox``."""
+    box = _as_bbox(bbox)
+    clauses = "\n".join(f"          {selector}({box.overpass_bbox});" for selector in selectors)
+    return (
+        f"[out:json][timeout:{timeout}];\n"
+        "(\n"
+        f"{clauses}\n"
+        ");\n"
+        "out body;\n"
+        ">;\n"
+        "out skel qt;\n"
+    )
+
+
+def map_overpass_query(bbox=None) -> str:
+    """Streets, land use, and water for the 2D map. No buildings and no trees."""
+    return _overpass_query(bbox, MAP_SELECTORS, timeout=25)
+
+
+def detail_overpass_query(bbox=None) -> str:
+    """Building footprints, building parts, and trees for one slippy tile."""
+    return _overpass_query(bbox, DETAIL_SELECTORS, timeout=60)
+
+
 def fetch_overpass() -> dict:
     """Download buildings, roads, parks, water, trees, and pedestrian areas."""
     print("Querying Overpass for District 1…", flush=True)
@@ -1112,6 +1165,50 @@ def build_tile_documents(tile_bboxes, payload=None) -> list[dict]:
             use_cache=False,
         )
     return [build_tile_document(box, payload) for box in boxes]
+
+
+def build_map_document(tile_bbox, payload=None) -> dict:
+    """Streets, water, and the painted basemap for one map tile.
+
+    The box is the 3 by 3 block. Pass ``payload`` to skip Overpass.
+    """
+    tile = _bbox_tuple(tile_bbox)
+    if payload is None:
+        print(f"Querying Overpass map {tile}…", flush=True)
+        payload = query_overpass(
+            map_overpass_query(expand_bbox(tile)),
+            timeout=40,
+            endpoints=OVERPASS_ENDPOINTS,
+            use_cache=False,
+        )
+    city, rings, basemap = assemble_tile_city(tile, payload, [])
+    return {
+        "bbox": list(tile),
+        "street_count": len(_drawn_streets(city)),
+        "water": water_features(rings),
+        "basemap": basemap,
+    }
+
+
+def build_detail_document(tile_bbox, payload=None) -> dict:
+    """Buildings and trees for one slippy tile. Pass ``payload`` to skip Overpass."""
+    tile = _bbox_tuple(tile_bbox)
+    if payload is None:
+        print(f"Querying Overpass buildings {tile}…", flush=True)
+        payload = query_overpass(
+            detail_overpass_query(expand_bbox(tile)),
+            timeout=90,
+            endpoints=OVERPASS_ENDPOINTS,
+            use_cache=False,
+        )
+    city, _rings, _basemap = assemble_tile_city(tile, payload, [])
+    return {
+        "bbox": list(tile),
+        "building_count": city.building_count,
+        "buildings": building_features(city),
+        "tree_count": city.tree_count,
+        "trees": tree_features(city),
+    }
 
 
 def write_outputs(city: o3.CityModel3D, rings) -> None:

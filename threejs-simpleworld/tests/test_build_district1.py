@@ -21,6 +21,10 @@ from scripts.build_district1 import (
     pedestrian_area_rings,
     saigon_river_rings,
     street_corridor_rings,
+    build_detail_document,
+    build_map_document,
+    detail_overpass_query,
+    map_overpass_query,
     tile_overpass_query,
 )
 from scripts.atlas_gap import add_missing_atlas_buildings
@@ -324,6 +328,67 @@ def test_overpass_query_includes_pedestrian_street_areas():
 def test_tile_query_includes_residential_landuse():
     assert 'way["landuse"="residential"]' in tile_overpass_query(DISTRICT1_BBOX)
     assert 'relation["leisure"="garden"]' in tile_overpass_query(DISTRICT1_BBOX)
+
+
+def test_map_query_asks_for_streets_and_not_buildings():
+    query = map_overpass_query(DISTRICT1_BBOX)
+    assert 'way["highway"]' in query
+    assert 'way["natural"="water"]' in query
+    assert 'way["landuse"="residential"]' in query
+    assert 'way["building"]' not in query
+    assert 'node["natural"="tree"]' not in query
+
+
+def test_detail_query_asks_for_buildings_and_trees_only():
+    query = detail_overpass_query(DISTRICT1_BBOX)
+    assert 'way["building"]' in query
+    assert 'way["building:part"]' in query
+    assert 'node["natural"="tree"]' in query
+    assert 'way["highway"]' not in query
+    assert 'way["natural"="water"]' not in query
+
+
+def test_map_document_keeps_streets_and_water_and_drops_buildings():
+    tile = (106.70, 10.77, 106.71, 10.78)
+    building = _closed_way(1, 106.702, 10.772, 106.703, 10.773, {"building": "yes", "height": "10"})
+    pond = _closed_way(30, 106.705, 10.775, 106.706, 10.776, {"natural": "water"})
+    road = _open_way(
+        80,
+        [(106.701, 10.7745), (106.708, 10.7745)],
+        {"highway": "primary", "lanes": "4"},
+    )
+    document = build_map_document(tile, {"elements": building + pond + road})
+
+    assert document["bbox"] == list(tile)
+    assert document["street_count"] == 1
+    assert document["water"]
+    assert "buildings" not in document
+    assert document["basemap"]["roads"][0]["points"][0] == [106.701, 10.7745]
+
+
+def test_detail_document_keeps_buildings_and_trees_only():
+    tile = (106.70, 10.77, 106.71, 10.78)
+    building = _closed_way(1, 106.702, 10.772, 106.703, 10.773, {"building": "yes", "height": "10"})
+    tree = {
+        "type": "node",
+        "id": 7,
+        "lon": 106.704,
+        "lat": 10.774,
+        "tags": {"natural": "tree"},
+    }
+    road = _open_way(
+        80,
+        [(106.701, 10.7745), (106.708, 10.7745)],
+        {"highway": "primary", "lanes": "4"},
+    )
+    document = build_detail_document(tile, {"elements": building + [tree] + road})
+
+    assert document["building_count"] == 1
+    assert document["buildings"][0]["height"] == 10
+    assert document["tree_count"] == 1
+    assert "basemap" not in document
+    assert "water" not in document
+    assert "street_count" not in document
 
 
 def test_adjacent_tiles_keep_each_building_once():

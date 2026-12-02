@@ -16,9 +16,13 @@ import {
   lonLatToTile,
   lonLatToWorld,
   originFromBbox,
+  MAP_SPAN,
+  mapTileFor,
+  mapTilesCovering,
   planTileSet,
   tileKey,
   tileToBbox,
+  tilesInRadius,
   worldToLonLat,
 } from "./tile_streamer.js";
 
@@ -62,6 +66,23 @@ test("the load radius is a 3 by 3 block and the keep radius holds the ring outsi
   assert.equal(plan.drop.includes("15/102/200"), false);
   assert.equal(plan.drop.includes("15/104/200"), true);
   assert.equal(plan.keepKeys.has("15/102/200"), true);
+});
+
+test("one map tile covers the 3 by 3 block around its centre", () => {
+  const center = { z: 15, x: 100, y: 199 };
+  const covered = mapTilesCovering(tilesInRadius(center, LOAD_RADIUS));
+
+  assert.equal(MAP_SPAN, 3);
+  assert.deepEqual(mapTileFor(center), { z: 15, x: 33, y: 66 });
+  assert.deepEqual(covered, [{ z: 15, x: 33, y: 66 }]);
+});
+
+test("a building tile on a map-tile corner needs the neighbouring map tiles", () => {
+  const center = { z: 15, x: 101, y: 200 };
+  const covered = mapTilesCovering(tilesInRadius(center, LOAD_RADIUS));
+  const keys = covered.map((tile) => `${tile.z}/${tile.x}/${tile.y}`);
+
+  assert.deepEqual(keys.sort(), ["15/33/66", "15/33/67", "15/34/66", "15/34/67"]);
 });
 
 test("a footprint extrudes to its height in tile-local metres", () => {
@@ -178,6 +199,42 @@ test("tile requests wait until the camera has stopped", async () => {
     streamer.update({ x: 80, z: 0 }, 1000);
     streamer.update({ x: 80, z: 0 }, 1000 + STREAM_SETTLE_MS - 1);
     assert.equal(requested.length, afterRest);
+  } finally {
+    streamer.dispose();
+    globalThis.fetch = previous;
+  }
+});
+
+test("building tiles wait until their map tile has answered", async () => {
+  const requested = [];
+  let releaseMap;
+  const mapGate = new Promise((resolve) => {
+    releaseMap = resolve;
+  });
+  const previous = globalThis.fetch;
+  globalThis.fetch = (url) => {
+    const address = String(url);
+    requested.push(address);
+    if (address.includes("/api/map/")) {
+      return mapGate.then(() => ({ ok: false, status: 500 }));
+    }
+    return Promise.resolve({ ok: false, status: 503 });
+  };
+  const scene = new THREE.Scene();
+  const streamer = createTileStreamer({ scene, bbox: SESSION_BBOX });
+  streamer.setActive(true);
+  try {
+    streamer.update({ x: 0, z: 0 }, 0);
+    streamer.update({ x: 40, z: 0 }, 100);
+    streamer.update({ x: 40, z: 0 }, 100 + STREAM_SETTLE_MS);
+    assert.ok(requested.length > 0);
+    assert.ok(requested.every((url) => url.includes("/api/map/")));
+
+    releaseMap();
+    for (let step = 0; step < 8; step += 1) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.ok(requested.some((url) => url.includes("/api/tiles/")));
   } finally {
     streamer.dispose();
     globalThis.fetch = previous;

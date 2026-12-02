@@ -1,9 +1,10 @@
 """Serve camera-driven map tiles built by scripts/build_district1.py.
 
-The viewer proxies ``/api`` to this process. One Overpass download fills the
-3 by 3 neighbourhood and is cached under ``.cache/tiles/v4``. The JSON carries
-building footprints, streets, water, and trees. The viewer extrudes them.
-The Global Building Atlas is not queried here.
+The viewer proxies ``/api`` to this process. A map tile is a 3 by 3 block of
+slippy tiles and carries streets, land use, and water. A building tile is one
+slippy tile of footprints and trees. The map query is the one that should
+return first. Both are cached under ``.cache/tiles/v5``. The Global Building
+Atlas is not queried here.
 """
 
 from __future__ import annotations
@@ -22,19 +23,25 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.build_district1 import build_tile_documents
+from scripts.build_district1 import build_detail_document, build_map_document
 
 HOST = "127.0.0.1"
 PORT = 8765
 TILE_ZOOM_MIN = 14
 TILE_ZOOM_MAX = 16
-CACHE_DIR = ROOT / ".cache" / "tiles" / "v4"
+CACHE_DIR = ROOT / ".cache" / "tiles" / "v5"
 TILE_PATH = re.compile(r"^/api/tiles/(\d+)/(\d+)/(\d+)\.json$")
+MAP_PATH = re.compile(r"^/api/map/(\d+)/(\d+)/(\d+)\.json$")
+# One map tile covers this many slippy tiles on each side (3 x 3 = 9).
+MAP_SPAN = 3
 NEIGHBORHOOD_RADIUS = 1
 
 _TILE_LOCKS_GUARD = threading.Lock()
-_TILE_FLIGHTS: dict[tuple[int, int, int], threading.Event] = {}
-_OVERPASS_SLOTS = threading.BoundedSemaphore(2)
+_MAP_FLIGHTS: dict[tuple[int, int, int], threading.Event] = {}
+_DETAIL_FLIGHTS: dict[tuple[int, int, int], threading.Event] = {}
+# The map keeps its own Overpass slot, so a building query cannot delay it.
+_MAP_SLOTS = threading.BoundedSemaphore(1)
+_DETAIL_SLOTS = threading.BoundedSemaphore(1)
 
 
 def tile_to_bbox(z: int, x: int, y: int) -> tuple[float, float, float, float]:
@@ -71,9 +78,30 @@ def _atomic_write(path: Path, payload: bytes) -> None:
     os.replace(temporary, path)
 
 
-def cached_tile_path(z: int, x: int, y: int) -> Path:
-    """JSON path for one tile."""
-    return CACHE_DIR / str(z) / str(x) / f"{y}.json"
+def map_cache_path(z: int, mx: int, my: int) -> Path:
+    """JSON path for one 3 by 3 map tile."""
+    return CACHE_DIR / "map" / str(z) / str(mx) / f"{my}.json"
+
+
+def detail_cache_path(z: int, x: int, y: int) -> Path:
+    """JSON path for one building tile."""
+    return CACHE_DIR / "detail" / str(z) / str(x) / f"{y}.json"
+
+
+def map_tile_bounds(z: int, mx: int, my: int, span: int = MAP_SPAN) -> tuple[float, float, float, float]:
+    """Lon/lat box of map tile ``(mx, my)``. It covers ``span`` by ``span`` slippy tiles."""
+    if z < 0:
+        raise ValueError(f"zoom must be positive, got {z}")
+    n = 2**z
+    x0 = mx * span
+    y0 = my * span
+    if x0 < 0 or y0 < 0 or x0 >= n or y0 >= n:
+        raise ValueError(f"map tile {z}/{mx}/{my} is outside the map")
+    x1 = min(x0 + span, n) - 1
+    y1 = min(y0 + span, n) - 1
+    west, _south, _east, north = tile_to_bbox(z, x0, y0)
+    _west, south, east, _north = tile_to_bbox(z, x1, y1)
+    return (west, south, east, north)
 
 
 def neighborhood_tiles(z: int, x: int, y: int, radius: int = NEIGHBORHOOD_RADIUS) -> list[tuple[int, int, int]]:
@@ -91,76 +119,84 @@ def neighborhood_tiles(z: int, x: int, y: int, radius: int = NEIGHBORHOOD_RADIUS
     return [(tz, tx, ty) for tz, tx, ty, _rank in tiles]
 
 
-def _claim_missing(z: int, x: int, y: int):
-    """Reserve every uncached neighbour under one completion event.
-
-    A caller that arrives while a neighbour is already reserved waits on that
-    event instead of starting a second Overpass query.
-    """
-    key = (z, x, y)
+def _claim(flights: dict[tuple[int, int, int], threading.Event], key: tuple[int, int, int]):
+    """Reserve ``key``, or return the event already waiting on it."""
     with _TILE_LOCKS_GUARD:
-        existing = _TILE_FLIGHTS.get(key)
+        existing = flights.get(key)
         if existing is not None:
-            return False, existing, []
+            return False, existing
         event = threading.Event()
-        claimed = []
-        for tile in neighborhood_tiles(z, x, y):
-            if cached_tile_path(*tile).exists() or tile in _TILE_FLIGHTS:
-                continue
-            _TILE_FLIGHTS[tile] = event
-            claimed.append(tile)
-        if key not in _TILE_FLIGHTS:
-            _TILE_FLIGHTS[key] = event
-            claimed.append(key)
-        return True, event, claimed
+        flights[key] = event
+        return True, event
 
 
-def _release_claim(claimed, event: threading.Event) -> None:
+def _release(flights: dict[tuple[int, int, int], threading.Event], key, event: threading.Event) -> None:
     with _TILE_LOCKS_GUARD:
-        for tile in claimed:
-            if _TILE_FLIGHTS.get(tile) is event:
-                _TILE_FLIGHTS.pop(tile, None)
+        if flights.get(key) is event:
+            flights.pop(key, None)
     event.set()
 
 
-def _build_claimed(claimed: list[tuple[int, int, int]]) -> None:
-    """Download Overpass once and write a JSON document for each claimed tile."""
-    if not claimed:
-        return
-    documents = build_tile_documents([tile_to_bbox(*tile) for tile in claimed])
-    for tile, document in zip(claimed, documents):
-        body = (json.dumps(document) + "\n").encode("utf-8")
-        _atomic_write(cached_tile_path(*tile), body)
-        print(
-            f"Cached tile {tile[0]}/{tile[1]}/{tile[2]}: "
-            f"{document['building_count']} buildings, {len(body)} bytes",
-            flush=True,
-        )
+def _write_json(path: Path, document: dict) -> bytes:
+    body = (json.dumps(document) + "\n").encode("utf-8")
+    _atomic_write(path, body)
+    return body
 
 
-def ensure_tile(z: int, x: int, y: int) -> Path:
-    """Return the tile JSON, building the neighbourhood on a cache miss."""
-    path = cached_tile_path(z, x, y)
+def _ensure(path: Path, key: tuple[int, int, int], flights, slots, build) -> Path:
+    """Return ``path``, running ``build`` once when it is missing."""
     if path.exists():
         return path
-    owner, event, claimed = _claim_missing(z, x, y)
+    owner, event = _claim(flights, key)
     if not owner:
         event.wait(timeout=300)
         if not path.exists():
-            raise RuntimeError(f"tile {z}/{x}/{y} was not cached")
+            raise RuntimeError(f"tile {key[0]}/{key[1]}/{key[2]} was not cached")
         return path
     try:
-        with _OVERPASS_SLOTS:
-            _build_claimed(claimed)
+        with slots:
+            if not path.exists():
+                build()
     finally:
-        _release_claim(claimed, event)
+        _release(flights, key, event)
     if not path.exists():
-        raise RuntimeError(f"tile {z}/{x}/{y} was not cached")
+        raise RuntimeError(f"tile {key[0]}/{key[1]}/{key[2]} was not cached")
     return path
 
 
+def ensure_map(z: int, mx: int, my: int) -> Path:
+    """Return the map JSON, querying streets and water on a cache miss."""
+    path = map_cache_path(z, mx, my)
+
+    def build() -> None:
+        document = build_map_document(map_tile_bounds(z, mx, my))
+        body = _write_json(path, document)
+        print(
+            f"Cached map {z}/{mx}/{my}: {document['street_count']} streets, {len(body)} bytes",
+            flush=True,
+        )
+
+    return _ensure(path, (z, mx, my), _MAP_FLIGHTS, _MAP_SLOTS, build)
+
+
+def ensure_detail(z: int, x: int, y: int) -> Path:
+    """Return the building JSON, querying footprints and trees on a cache miss."""
+    path = detail_cache_path(z, x, y)
+
+    def build() -> None:
+        document = build_detail_document(tile_to_bbox(z, x, y))
+        body = _write_json(path, document)
+        print(
+            f"Cached buildings {z}/{x}/{y}: "
+            f"{document['building_count']} buildings, {document['tree_count']} trees, {len(body)} bytes",
+            flush=True,
+        )
+
+    return _ensure(path, (z, x, y), _DETAIL_FLIGHTS, _DETAIL_SLOTS, build)
+
+
 class TileHandler(BaseHTTPRequestHandler):
-    """GET /api/health and GET /api/tiles/{z}/{x}/{y}.json."""
+    """GET /api/health, GET /api/map/{z}/{x}/{y}.json, and GET /api/tiles/{z}/{x}/{y}.json."""
 
     protocol_version = "HTTP/1.1"
 
@@ -185,7 +221,9 @@ class TileHandler(BaseHTTPRequestHandler):
         if path == "/api/health":
             self._send_json(200, {"ok": True})
             return
-        match = TILE_PATH.fullmatch(path)
+        map_match = MAP_PATH.fullmatch(path)
+        detail_match = TILE_PATH.fullmatch(path)
+        match = map_match or detail_match
         if match is None:
             self._send_json(404, {"error": "not found"})
             return
@@ -194,12 +232,15 @@ class TileHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": f"zoom must be {TILE_ZOOM_MIN}..{TILE_ZOOM_MAX}"})
             return
         try:
-            tile_to_bbox(z, x, y)
+            if map_match is not None:
+                map_tile_bounds(z, x, y)
+            else:
+                tile_to_bbox(z, x, y)
         except ValueError as exc:
             self._send_json(400, {"error": str(exc)})
             return
         try:
-            json_path = ensure_tile(z, x, y)
+            json_path = ensure_map(z, x, y) if map_match is not None else ensure_detail(z, x, y)
         except Exception as exc:
             self._send_json(500, {"error": str(exc)})
             return

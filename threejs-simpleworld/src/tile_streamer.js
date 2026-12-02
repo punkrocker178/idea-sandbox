@@ -9,6 +9,8 @@ export const SESSION_BBOX = [106.6816889, 10.753519, 106.7151954, 10.7969493];
 export const STREAM_ZOOM = 15;
 export const LOAD_RADIUS = 1;
 export const KEEP_RADIUS = 2;
+/** One map tile covers this many building tiles on each side. */
+export const MAP_SPAN = 3;
 /** Wait this long after the last real camera move before requesting tiles. */
 export const STREAM_SETTLE_MS = 400;
 /** Motion smaller than this, in metres, counts as stopped. */
@@ -21,7 +23,8 @@ const TREE_Y = 0.25;
 const STREET_Y = 0.12;
 const BRIDGE_Y = 0.55;
 const MAX_STREET_WIDTH = 30;
-const MAX_FETCHES = 3;
+const MAX_MAP_FETCHES = 2;
+const MAX_DETAIL_FETCHES = 2;
 
 export function originFromBbox(bbox) {
   return {
@@ -76,6 +79,33 @@ export function tileToBbox(z, x, y) {
 
 export function tileKey(tile) {
   return `${tile.z}/${tile.x}/${tile.y}`;
+}
+
+/** Map-tile index for a building tile. A map tile is a 3 by 3 block. */
+export function mapTileFor(tile, span = MAP_SPAN) {
+  return {
+    z: tile.z,
+    x: Math.floor(tile.x / span),
+    y: Math.floor(tile.y / span),
+  };
+}
+
+export function mapTileKey(tile) {
+  return `map/${tile.z}/${tile.x}/${tile.y}`;
+}
+
+/** Unique map tiles covering ``tiles``, in the order those tiles arrive. */
+export function mapTilesCovering(tiles, span = MAP_SPAN) {
+  const seen = new Set();
+  const maps = [];
+  for (const tile of tiles) {
+    const map = mapTileFor(tile, span);
+    const key = mapTileKey(map);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    maps.push(map);
+  }
+  return maps;
 }
 
 export function tilesInRadius(center, radius) {
@@ -457,6 +487,11 @@ export function createTreeMesh(trees, bounds) {
   return group;
 }
 
+function boundsFromBbox(bbox) {
+  const [lonWest, latSouth, lonEast, latNorth] = bbox;
+  return { lonWest, latSouth, lonEast, latNorth };
+}
+
 export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
   const origin = originFromBbox(bbox);
   const root = new THREE.Group();
@@ -464,114 +499,178 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
   root.visible = false;
   scene.add(root);
 
-  const tiles = new Map();
-  const inflight = new Map();
-  const queued = new Set();
-  const queue = [];
-  let wanted = new Set();
+  const maps = new Map();
+  const details = new Map();
+  const mapInflight = new Map();
+  const detailInflight = new Map();
+  const mapQueued = new Set();
+  const detailQueued = new Set();
+  const mapQueue = [];
+  const detailQueue = [];
+  const mapFailed = new Set();
+  let wantedMaps = new Set();
+  let wantedDetails = new Set();
+  let detailTiles = [];
   let active = false;
   let groundMode = "satellite";
-  let fetching = 0;
+  let mapFetching = 0;
+  let detailFetching = 0;
   let anchor = null;
   let stillSince = 0;
   let awaitingRest = false;
 
-  function applyGround(tile) {
-    const texture = groundMode === "map" ? tile.mapTexture : tile.satelliteTexture;
-    tile.ground.material.map = texture || null;
-    tile.ground.material.color.set(texture ? "#ffffff" : "#e6dfd3");
-    tile.ground.material.needsUpdate = true;
+  function applyGround(record) {
+    const texture = groundMode === "map" ? record.mapTexture : record.satelliteTexture;
+    record.ground.material.map = texture || record.mapTexture || null;
+    record.ground.material.color.set(record.ground.material.map ? "#ffffff" : "#e6dfd3");
+    record.ground.material.needsUpdate = true;
   }
 
   function snapshot() {
     let buildings = 0;
     let streets = 0;
     let trees = 0;
-    let ready = 0;
-    for (const tile of tiles.values()) {
-      if (!tile.meta) continue;
-      ready += 1;
-      buildings += Number(tile.meta.building_count) || 0;
-      streets += Number(tile.meta.street_count) || 0;
-      trees += Number(tile.meta.tree_count) || 0;
+    let mapsReady = 0;
+    let detailsReady = 0;
+    for (const [key, record] of maps) {
+      if (!record.meta) continue;
+      streets += Number(record.meta.street_count) || 0;
+      if (wantedMaps.has(key)) mapsReady += 1;
     }
+    for (const [key, record] of details) {
+      if (!record.meta) continue;
+      buildings += Number(record.meta.building_count) || 0;
+      trees += Number(record.meta.tree_count) || 0;
+      if (wantedDetails.has(key)) detailsReady += 1;
+    }
+    const pending = mapFetching + mapQueued.size + detailFetching + detailQueued.size;
     const stats = {
       buildings,
       streets,
       trees,
-      ready,
-      total: wanted.size,
-      pending: fetching + queued.size,
+      ready: detailsReady,
+      total: wantedDetails.size,
+      pending,
+      mapsReady,
+      mapsTotal: wantedMaps.size,
     };
     onStats?.(stats);
     if (!active) return stats;
-    if (stats.pending > 0) onStatus?.(`Streaming tiles ${Math.min(stats.ready, stats.total)}/${stats.total || stats.ready}`);
-    else if (stats.ready > 0) onStatus?.("ready");
+    if (pending > 0) {
+      onStatus?.(
+        `Map ${mapsReady}/${wantedMaps.size} · buildings ${detailsReady}/${wantedDetails.size}`,
+      );
+    } else if (mapsReady > 0 || detailsReady > 0) onStatus?.("ready");
     return stats;
   }
 
-  function cancel(key) {
-    wanted.delete(key);
-    queued.delete(key);
-    const controller = inflight.get(key);
-    controller?.abort();
-    inflight.delete(key);
-    const tile = tiles.get(key);
-    if (!tile) return;
-    root.remove(tile.group);
-    disposeTileObject(tile.group);
-    tile.satelliteTexture?.dispose();
-    tile.mapTexture?.dispose();
-    tiles.delete(key);
+  function dropGroup(record) {
+    if (!record) return;
+    root.remove(record.group);
+    disposeTileObject(record.group);
+    record.satelliteTexture?.dispose();
+    record.mapTexture?.dispose();
   }
 
-  function enqueue(tile) {
-    const key = tileKey(tile);
-    if (tiles.has(key) || inflight.has(key) || queued.has(key) || !wanted.has(key)) return false;
-    queued.add(key);
-    queue.push(tile);
-    pump();
+  function cancelMap(key) {
+    wantedMaps.delete(key);
+    mapFailed.delete(key);
+    mapQueued.delete(key);
+    mapInflight.get(key)?.abort();
+    mapInflight.delete(key);
+    const record = maps.get(key);
+    dropGroup(record);
+    maps.delete(key);
+  }
+
+  function cancelDetail(key) {
+    wantedDetails.delete(key);
+    detailQueued.delete(key);
+    detailInflight.get(key)?.abort();
+    detailInflight.delete(key);
+    const record = details.get(key);
+    dropGroup(record);
+    details.delete(key);
+  }
+
+  function enqueueMap(tile) {
+    const key = mapTileKey(tile);
+    if (maps.has(key) || mapInflight.has(key) || mapQueued.has(key) || !wantedMaps.has(key)) return false;
+    mapQueued.add(key);
+    mapQueue.push(tile);
+    pumpMaps();
     return true;
   }
 
-  function pump() {
-    while (fetching < MAX_FETCHES && queue.length) {
-      const tile = queue.shift();
-      const key = tileKey(tile);
-      if (!queued.has(key) || !wanted.has(key)) {
-        queued.delete(key);
+  function enqueueDetail(tile) {
+    const key = tileKey(tile);
+    const mapKey = mapTileKey(mapTileFor(tile));
+    if (details.has(key) || detailInflight.has(key) || detailQueued.has(key) || !wantedDetails.has(key)) {
+      return false;
+    }
+    if (!maps.has(mapKey) && !mapFailed.has(mapKey)) return false;
+    detailQueued.add(key);
+    detailQueue.push(tile);
+    pumpDetails();
+    return true;
+  }
+
+  function releaseDetails() {
+    for (const tile of detailTiles) enqueueDetail(tile);
+  }
+
+  function pumpMaps() {
+    while (mapFetching < MAX_MAP_FETCHES && mapQueue.length) {
+      const tile = mapQueue.shift();
+      const key = mapTileKey(tile);
+      if (!mapQueued.has(key) || !wantedMaps.has(key)) {
+        mapQueued.delete(key);
         continue;
       }
-      queued.delete(key);
-      start(tile);
+      mapQueued.delete(key);
+      startMap(tile);
     }
   }
 
-  async function start(tile) {
-    const key = tileKey(tile);
-    const controller = new AbortController();
-    inflight.set(key, controller);
-    fetching += 1;
-    try {
-      const metaResponse = await fetch(`/api/tiles/${key}.json`, { signal: controller.signal });
-      if (!metaResponse.ok) {
-        throw new Error(`Tile ${key} failed (${metaResponse.status})`);
+  function pumpDetails() {
+    while (detailFetching < MAX_DETAIL_FETCHES && detailQueue.length) {
+      const tile = detailQueue.shift();
+      const key = tileKey(tile);
+      if (!detailQueued.has(key) || !wantedDetails.has(key)) {
+        detailQueued.delete(key);
+        continue;
       }
-      const meta = await metaResponse.json();
-      if (controller.signal.aborted || !wanted.has(key)) return;
-      const bounds = tileToBbox(tile.z, tile.x, tile.y);
-      const center = tileCenter(bounds);
-      const world = lonLatToWorld(center.lon, center.lat, origin);
+      detailQueued.delete(key);
+      startDetail(tile);
+    }
+  }
+
+  function place(group, bounds) {
+    const center = tileCenter(bounds);
+    const world = lonLatToWorld(center.lon, center.lat, origin);
+    group.position.set(world.x, 0, world.z);
+  }
+
+  async function startMap(tile) {
+    const key = mapTileKey(tile);
+    const controller = new AbortController();
+    mapInflight.set(key, controller);
+    mapFetching += 1;
+    let failed = false;
+    try {
+      const response = await fetch(`/api/map/${tile.z}/${tile.x}/${tile.y}.json`, {
+        signal: controller.signal,
+      });
+      if (!response.ok) throw new Error(`Map ${key} failed (${response.status})`);
+      const meta = await response.json();
+      if (controller.signal.aborted || !wantedMaps.has(key)) return;
+      const bounds = boundsFromBbox(meta.bbox);
       const group = new THREE.Group();
-      group.name = `tile-${key}`;
-      group.position.set(world.x, 0, world.z);
+      group.name = `map-${tile.z}/${tile.x}/${tile.y}`;
+      place(group, bounds);
       const ground = localGround(bounds);
       ground.name = "ground";
-      const buildings = createBuildingMesh(meta.buildings, bounds);
-      const water = createWaterMesh(meta.water, bounds);
-      const trees = createTreeMesh(meta.trees, bounds);
-      const streets = createStreetMesh(meta.basemap?.roads, bounds);
-      group.add(ground, buildings, water, streets, trees);
+      group.add(ground, createWaterMesh(meta.water, bounds), createStreetMesh(meta.basemap?.roads, bounds));
       const record = {
         group,
         ground,
@@ -579,27 +678,57 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
         satelliteTexture: null,
         mapTexture: null,
       };
-      if (meta.basemap) {
-        record.mapTexture = textureFromCanvas(createBasemapCanvas(meta.basemap, bounds));
-      }
-      tiles.set(key, record);
+      if (meta.basemap) record.mapTexture = textureFromCanvas(createBasemapCanvas(meta.basemap, bounds));
+      mapFailed.delete(key);
+      maps.set(key, record);
       root.add(group);
       applyGround(record);
       stitchSatellite(bounds)
         .then((canvas) => {
-          if (controller.signal.aborted || tiles.get(key) !== record) return;
+          if (controller.signal.aborted || maps.get(key) !== record) return;
           record.satelliteTexture = textureFromCanvas(canvas);
           applyGround(record);
         })
         .catch(() => {});
     } catch (error) {
       if (error?.name === "AbortError") return;
+      failed = true;
+      mapFailed.add(key);
+    } finally {
+      mapFetching -= 1;
+      mapInflight.delete(key);
+      releaseDetails();
+      if (failed) onStatus?.(`Map ${tile.z}/${tile.x}/${tile.y} failed. Buildings still load.`, true);
+      else snapshot();
+      pumpMaps();
+    }
+  }
+
+  async function startDetail(tile) {
+    const key = tileKey(tile);
+    const controller = new AbortController();
+    detailInflight.set(key, controller);
+    detailFetching += 1;
+    try {
+      const response = await fetch(`/api/tiles/${key}.json`, { signal: controller.signal });
+      if (!response.ok) throw new Error(`Tile ${key} failed (${response.status})`);
+      const meta = await response.json();
+      if (controller.signal.aborted || !wantedDetails.has(key)) return;
+      const bounds = tileToBbox(tile.z, tile.x, tile.y);
+      const group = new THREE.Group();
+      group.name = `tile-${key}`;
+      place(group, bounds);
+      group.add(createBuildingMesh(meta.buildings, bounds), createTreeMesh(meta.trees, bounds));
+      details.set(key, { group, meta });
+      root.add(group);
+    } catch (error) {
+      if (error?.name === "AbortError") return;
       onStatus?.(`Tile ${key} failed. The rest of the stream continues.`, true);
     } finally {
-      fetching -= 1;
-      inflight.delete(key);
+      detailFetching -= 1;
+      detailInflight.delete(key);
       snapshot();
-      pump();
+      pumpDetails();
     }
   }
 
@@ -618,7 +747,7 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
     },
     setGroundMode(mode) {
       groundMode = mode === "map" ? "map" : "satellite";
-      for (const tile of tiles.values()) applyGround(tile);
+      for (const record of maps.values()) applyGround(record);
     },
     update(focus, now = performance.now()) {
       if (!active || !focus) return;
@@ -636,18 +765,26 @@ export function createTileStreamer({ scene, bbox, onStats, onStatus }) {
       awaitingRest = false;
       const { longitude, latitude } = worldToLonLat(focus.x, focus.z, origin);
       const center = lonLatToTile(longitude, latitude, STREAM_ZOOM);
-      const resident = new Set([...tiles.keys(), ...inflight.keys(), ...queued]);
-      const plan = planTileSet(center, resident);
-      wanted = new Set(plan.load.map(tileKey));
-      for (const key of plan.drop) cancel(key);
-      let added = false;
-      for (const tile of plan.load) {
-        if (enqueue(tile)) added = true;
+      const detailResident = new Set([...details.keys(), ...detailInflight.keys(), ...detailQueued]);
+      const plan = planTileSet(center, detailResident);
+      wantedDetails = new Set(plan.load.map(tileKey));
+      detailTiles = plan.load;
+      for (const key of plan.drop) cancelDetail(key);
+
+      const mapLoad = mapTilesCovering(plan.load);
+      const mapKeep = new Set(mapTilesCovering(tilesInRadius(center, KEEP_RADIUS)).map(mapTileKey));
+      const mapResident = new Set([...maps.keys(), ...mapInflight.keys(), ...mapQueued]);
+      wantedMaps = new Set(mapLoad.map(mapTileKey));
+      for (const key of mapResident) {
+        if (!mapKeep.has(key)) cancelMap(key);
       }
-      if (added || plan.drop.length) snapshot();
+      for (const tile of mapLoad) enqueueMap(tile);
+      releaseDetails();
+      snapshot();
     },
     dispose() {
-      for (const key of [...tiles.keys(), ...inflight.keys(), ...queued]) cancel(key);
+      for (const key of [...maps.keys(), ...mapInflight.keys(), ...mapQueued]) cancelMap(key);
+      for (const key of [...details.keys(), ...detailInflight.keys(), ...detailQueued]) cancelDetail(key);
       scene.remove(root);
     },
   };
