@@ -537,7 +537,7 @@ async function setViewMode(mode) {
       mapBbox = SESSION_BBOX;
       markButton.disabled = false;
     }
-    setStatus("Streaming tiles 0/9");
+    setStatus("Loading the map…");
     return;
   }
   viewMode = "static";
